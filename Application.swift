@@ -1,0 +1,128 @@
+import AppKit
+import Darwin
+import SwiftUI
+
+@main @MainActor
+final class Application: NSObject, NSApplicationDelegate {
+    private let monitor = Monitor()
+    private let popup = NSPopover()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var lockFile: Int32 = -1
+
+    static func main() {
+        if CommandLine.arguments.contains("--scan") {
+            let snapshot = Reader().scan()
+            for c in Client.allCases {
+                let sessions = snapshot.sessions.filter { $0.client == c }
+                print(
+                    c.rawValue, snapshot.issues[c] ?? "OK", sessions.count,
+                    Dictionary(grouping: sessions, by: { $0.phase.rawValue }).mapValues(\.count))
+            }
+            exit(snapshot.issues.isEmpty ? 0 : 1)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = Application()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let path = ProcessInfo.processInfo.environment["AGENT_RELAY_PREVIEW"],
+            CommandLine.arguments.contains("--preview")
+        {
+            preview(path)
+            return
+        }
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support/Agent Relay")
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            NSApp.terminate(nil)
+            return
+        }
+        lockFile = Darwin.open(
+            dir.appendingPathComponent("instance.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lockFile >= 0, flock(lockFile, LOCK_EX | LOCK_NB) == 0 else {
+            NSApp.terminate(nil)
+            return
+        }
+        item.button?.target = self
+        item.button?.action = #selector(toggle)
+        item.button?.imagePosition = .imageLeading
+        popup.behavior = .transient
+        monitor.refreshBadge = { [weak self] count, paused in
+            guard let b = self?.item.button else { return }
+            let glyph = paused ? "pause.circle" : (count > 0 ? "timer.circle.fill" : "timer")
+            b.image = NSImage(systemSymbolName: glyph, accessibilityDescription: "Agent Relay")
+            b.title = paused || count == 0 ? "" : " \(count)"
+            b.toolTip = paused ? "Agent Relay · 已暂停" : "Agent Relay · \(count) 个待处理会话"
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(wake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        monitor.start()
+    }
+    @objc func wake() { monitor.refresh() }
+    @objc func toggle() {
+        if popup.isShown {
+            popup.performClose(nil)
+            return
+        }
+        guard let b = item.button else { return }
+        monitor.refresh()
+        let screen = b.window?.screen ?? NSScreen.main
+        let size = PanelSize(availableHeight: screen?.visibleFrame.height ?? 720)
+        popup.contentViewController = NSHostingController(rootView: Panel(monitor: monitor, size: size))
+        popup.contentSize = size.dimensions
+        NSApp.activate(ignoringOtherApps: true)
+        popup.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popup.isShown { toggle() }
+        return true
+    }
+    func preview(_ path: String) {
+        let date = Date()
+        var snap = Snapshot()
+        snap.counts = [.codex: 6, .dsh: 2]
+        let examples: [(Client, Phase, String)] = [
+            (.codex, .ready, "检查单元测试结果"),
+            (.dsh, .approval, "等待确认发布测试版本"),
+            (.codex, .question, "选择应用图标配色"),
+            (.codex, .running, "对比两次构建的测试结果"), (.dsh, .question, "配置参数待核对"),
+            (.codex, .running, "多端测试"), (.codex, .running, "检查模拟样本"), (.codex, .running, "本地验证"),
+        ]
+        for (n, e) in examples.enumerated() {
+            snap.sessions.append(
+                Session(
+                    client: e.0, key: "demo-00\(4801+n)", turn: "1", title: e.2, phase: e.1,
+                    changed: date.addingTimeInterval(-482 - Double(n)), cwd: "", revision: ""))
+        }
+        monitor.snapshot = snap
+        monitor.lastScan = date
+        _ = monitor.state.process(snap, now: date)
+        monitor.state.arm(snap.sessions[0], now: date.addingTimeInterval(-1782))
+        let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
+        let view = NSHostingView(rootView: Panel(monitor: monitor, size: size))
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size.dimensions), styleMask: .borderless, backing: .buffered,
+            defer: false)
+        window.contentView = view
+        window.appearance = NSAppearance(named: .aqua)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            window.displayIfNeeded()
+            guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            do {
+                try bitmap.representation(using: .png, properties: [:])!.write(
+                    to: URL(fileURLWithPath: path), options: .atomic)
+            } catch { exit(1) }
+            NSApp.terminate(nil)
+        }
+    }
+}

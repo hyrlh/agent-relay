@@ -1,0 +1,9 @@
+/build/
+.DS_Store
+*.app/
+*.zip
+*.sqlite*
+*.jsonl
+state.json
+.env
+.env.*

@@ -1,0 +1,335 @@
+import Foundation
+import SQLite3
+
+@main
+enum RelayTests {
+    static func main() throws {
+        var count = 0
+        func check(_ condition: Bool, _ name: String) {
+            precondition(condition, name)
+            count += 1
+        }
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let deadline = start.addingTimeInterval(3600)
+        let uuid = UUID().uuidString
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("relay-tests-" + uuid)
+        let reader = Reader(home: folder)
+        try FileManager.default.createDirectory(at: reader.codex, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: reader.dsh, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func fixture(_ phase: Phase, _ turn: String = "one", _ revision: String = "r") -> Session {
+            Session(
+                client: .codex, key: uuid, turn: turn, title: "private-title-sample", phase: phase, changed: start,
+                cwd: "/tmp", revision: revision)
+        }
+        let running = fixture(.running)
+        let ready = fixture(.ready)
+        let snapshot = Snapshot(sessions: [ready])
+        func schedule() -> RelayState {
+            var state = RelayState()
+            state.arm(running, now: start.addingTimeInterval(-800))
+            _ = state.process(snapshot, now: start)
+            return state
+        }
+        var base = schedule()
+        check(base.minutes == 60, "defaults")
+        check(base.deadlines[ready.event] == deadline, "wait begins at prompt")
+        check(base.process(snapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "59:59")
+        check(base.process(snapshot, now: deadline).eligible.count == 1, "60:00")
+        let storage = Storage(file: folder.appendingPathComponent("state.json"))
+        try storage.save(base)
+        var restored = try storage.read()
+        check(restored.deadlines[ready.event] == deadline, "deadline restored")
+        check(restored.claim(ready, current: snapshot, now: deadline), "claim restored")
+        try storage.save(restored)
+        var later = try storage.read()
+        check(later.process(snapshot, now: deadline.addingTimeInterval(60)).eligible.isEmpty, "no repeat")
+        later.arm(ready, now: deadline)
+        check(later.armed.isEmpty, "spent ticket cannot be re-armed")
+        let stored = try String(contentsOf: storage.file, encoding: .utf8)
+        check(!stored.contains("private-title-sample") && !stored.contains("tmp"), "no title or path in history")
+        var paused = schedule()
+        paused.pause()
+        check(!paused.claim(ready, current: snapshot, now: deadline), "paused")
+        var dismissed = schedule()
+        dismissed.dismiss(ready)
+        check(!dismissed.claim(ready, current: snapshot, now: deadline), "dismiss")
+        var r = schedule()
+        check(
+            !r.claim(ready, current: Snapshot(sessions: [fixture(.ready, "one", "changed")]), now: deadline),
+            "race")
+        r = schedule()
+        check(!r.claim(ready, current: Snapshot(sessions: [fixture(.ready, "two")]), now: deadline), "new turn")
+        r = schedule()
+        check(
+            !r.claim(ready, current: Snapshot(sessions: [ready], issues: [.codex: "busy"]), now: deadline),
+            "unreadable state")
+        r = schedule()
+        _ = r.process(Snapshot(sessions: [fixture(.running, "two")]), now: start)
+        check(r.armed.isEmpty, "manual takeover")
+        var old = RelayState()
+        _ = old.process(snapshot, now: deadline)
+        old.arm(ready, now: deadline)
+        check(old.process(snapshot, now: deadline).eligible.isEmpty, "no instant replay")
+        for phase in [Phase.approval, .question, .failed, .stopped, .stalled, .done] {
+            var s = schedule()
+            let next = Snapshot(sessions: [fixture(phase)])
+            check(s.process(next, now: deadline).eligible.isEmpty && s.armed.isEmpty, "blocked phase")
+            check(Delivery(fixture(phase)) == nil, "disallow dispatch")
+        }
+        check(Signal.classify("是否继续？") == .ready, "simple continuation")
+        check(Signal.classify("Should I continue?") == .ready, "english")
+        check(Signal.classify("是否继续？", hasQuestion: true) == .question, "interactive cards")
+        check(Signal.classify("是否同意注册并启用参数，然后继续创建实验？") == .approval, "approval")
+        check(Signal.classify("确认后会发布。是否继续？") == .approval, "dangerous context")
+        check(Signal.classify("选 A 还是 B？") == .question, "business choice")
+        check(Signal.classify("Markdown 还是 JSON？") == .format, "optional rendering format")
+        check(
+            Signal.classify("Markdown 还是 JSON？", hasQuestion: true) == .question,
+            "never auto-fill structured questions")
+        check(Signal.classify("是否授权？\nMarkdown 还是 JSON？") == .approval, "no partial approval")
+        check(Delivery(fixture(.format))?.arguments.last == "Markdown", "plain format payload")
+        check(
+            Signal.distinctInput("继续") == false && !Signal.distinctInput("Markdown"),
+            "prevent relay feedback loops")
+        check(Signal.distinctInput("please inspect the logs"), "new independent prompt")
+        var defaults = RelayState()
+        _ = defaults.process(snapshot, now: start)
+        check(defaults.armed.isEmpty, "upgrade excludes existing questions")
+        func fresh(_ phase: Phase, _ tag: String, _ at: Date, distinct: Bool = false) -> Session {
+            Session(
+                client: .codex, key: uuid, turn: tag, title: "test", phase: phase, changed: at, cwd: "/tmp",
+                revision: "v", hasDistinctInput: distinct)
+        }
+        let asked = start.addingTimeInterval(1)
+        let request = fresh(.ready, "next", asked)
+        let current = Snapshot(sessions: [request])
+        _ = defaults.process(current, now: asked)
+        check(defaults.scheduledAutomatically == [request.ticket], "automatic scheduling for new requests")
+        check(defaults.process(current, now: deadline).eligible.isEmpty, "wait full 60 minutes")
+        var disabled = defaults
+        disabled.setAutomatic(false, now: deadline)
+        check(disabled.armed.isEmpty, "disable cancels automatic tickets")
+        var takenOver = defaults
+        let answered = Snapshot(sessions: [fresh(.running, "new", deadline)])
+        check(
+            takenOver.process(answered, now: deadline).eligible.isEmpty && takenOver.armed.isEmpty,
+            "reply cancels scheduled delivery")
+        let due = asked.addingTimeInterval(3600)
+        try storage.save(defaults)
+        var pending = try storage.read()
+        check(pending.process(current, now: due).eligible.count == 1, "restored automatic schedule")
+        check(pending.claim(request, current: current, now: due), "one automatic decision")
+        _ = pending.process(Snapshot(sessions: [fresh(.ready, "again", due)]), now: due)
+        check(pending.armed.isEmpty, "prevent repeated automatic replies")
+        _ = pending.process(Snapshot(sessions: [fresh(.format, "later", due, distinct: true)]), now: due)
+        check(pending.armed.count == 1, "new independent input unlocks another turn")
+        for phase in [Phase.approval, .question, .failed, .stopped, .stalled, .running] {
+            var v = RelayState()
+            _ = v.process(Snapshot(), now: start)
+            let snap = Snapshot(sessions: [fresh(phase, "blocked", asked)])
+            _ = v.process(snap, now: asked)
+            check(v.process(snap, now: due).eligible.isEmpty && v.armed.isEmpty, "never automate \(phase)")
+        }
+        var logItem = Decision(request, delivery: Delivery(request)!, automatic: true, deadline: due, now: due)
+        let log = storage.journal
+        var userState = RelayState()
+        userState.arm(running, now: start)
+        userState.cancel(running)
+        userState.dismiss(ready)
+        _ = userState.process(Snapshot(sessions: [fixture(.approval)]), now: deadline)
+        let emptyHistory = try log.recent()
+        check(emptyHistory.isEmpty, "manual actions and reminders never become delivery history")
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(userState)) as! [String: Any]
+        legacy["notices"] = [["message": "ignored manual action"]]
+        let migrated = try JSONDecoder().decode(
+            RelayState.self, from: JSONSerialization.data(withJSONObject: legacy))
+        let savedState = try JSONEncoder().encode(migrated)
+        check(!String(decoding: savedState, as: UTF8.self).contains("notices"), "do not retain legacy activity")
+        try log.append(logItem)
+        let inFlight = try log.recent()
+        check(inFlight.count == 1 && inFlight.first?.result == nil, "in-flight intent is not marked successful")
+        logItem.finishedAt = due
+        logItem.result = "模拟结果"
+        try log.append(logItem)
+        let merged = try log.recent()
+        check(
+            merged.count == 1 && merged.first?.id == logItem.id && merged.first?.result == "模拟结果",
+            "single row per delegated action")
+        for _ in 0..<62 {
+            try log.append(
+                Decision(request, delivery: Delivery(request)!, automatic: true, deadline: due, now: due))
+        }
+        let lines = try String(contentsOf: log.file, encoding: .utf8).split(separator: "\n")
+        check(lines.count == 64, "journal survives activity ring limit")
+        let page = try log.recent()
+        let all = try log.recent(limit: 100)
+        check(page.count == 60 && all.count == 63 && all.last?.id == logItem.id, "only activity view is bounded")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let first = try decoder.decode(Decision.self, from: Data(lines[0].utf8))
+        let last = try decoder.decode(Decision.self, from: Data(lines[1].utf8))
+        check(first.id == last.id && first.result == nil && last.result == "模拟结果", "link delivery and outcome")
+        check(
+            first.action == "继续" && first.deadline == due && first.session == uuid && first.turn == "next",
+            "decision metadata")
+        let attr = try FileManager.default.attributesOfItem(atPath: log.file.path)
+        check(attr[.posixPermissions] as? Int == 0o600, "private audit file")
+        var wouldSend = false
+        do {
+            try DecisionLog(file: folder).append(logItem)
+            wouldSend = true
+        } catch {}
+        check(!wouldSend, "fail closed on unwritable log")
+        let frame = PanelSize(availableHeight: 540).dimensions
+        check(frame.height < 540, "compact screen height")
+        let pages = PageLayout(height: 476, total: 8, requested: 0)
+        check(pages.range == 0..<3 && pages.pages == 3, "whole card pagination")
+        check(PageLayout(height: 476, total: 8, requested: 99).range == 6..<8, "last page is reachable")
+        check(PageLayout(height: 180, total: 1, requested: 3).range == 0..<1, "reset after filtering")
+        check(Signal.classify("任务已完成") == .done, "normal completion")
+        check(Signal.classify("代码已整理。是否继续？") != .ready, "refuse arbitrary suffix")
+        check(Delivery(ready)?.arguments.last == "继续", "send just the action")
+        check(
+            Delivery(ready)?.arguments == [
+                "queue", "--thread", uuid, "--resume", "--message", "继续",
+            ], "Codex fixed payload")
+
+        func sql(_ file: String, _ text: String) {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            precondition(sqlite3_open(reader.codex.appendingPathComponent(file).path, &db) == SQLITE_OK)
+            precondition(sqlite3_exec(db, text, nil, nil, nil) == SQLITE_OK)
+        }
+        sql(
+            "state_5.sqlite",
+            """
+            CREATE TABLE threads(id TEXT,cwd TEXT,name TEXT,archived INTEGER,thread_source TEXT,updated_at INTEGER);
+            INSERT INTO threads VALUES('\(uuid)','/tmp','Demo',0,'user',1800000000);
+            """)
+        sql(
+            "thread_history_1.sqlite",
+            """
+            CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,final_agent_item_id TEXT,rollout_ordinal INTEGER);
+            CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,created_at_ms INTEGER,completed_at_ms INTEGER,updated_at_ordinal INTEGER);
+            INSERT INTO thread_turns VALUES('\(uuid)','turn1','completed',1799999900,1800000000,'a',3);
+            INSERT INTO thread_items VALUES('\(uuid)','turn1','a','agentMessage','{"text":"需要我继续吗？"}',5,1800000000000,1800000000000,5);
+            """)
+        sql("queue_1.sqlite", "CREATE TABLE queued_items(thread_id TEXT);")
+        let id = "session-" + uuid
+        func writeDSH(active: Bool, open: Bool = false, kind: String = "end") throws {
+            let values: [String: Any] = [
+                "approvalState": ["turnOpen": open],
+                "turnBoundary": ["lastTurn": 1, "lastStepBoundary": ["kind": kind]],
+                "userQuestions": ["questions": ["active": active ? ["q"] : []]],
+                "turnOutline": ["turns": [["seq": 8, "turn": 1, "response": "是否继续？"]]],
+                "goal": ["current": NSNull()], "sessionStats": ["pendingCalls": [String: Int]()],
+                "actionCards": ["pendingStatus": [String: Int]()],
+                "inbox": ["queues": ["0": []], "claim": ["pending": []]],
+            ]
+            let root: [String: Any] = [
+                "record": ["identity": ["cwd": "/tmp"], "rows": values.mapValues { ["val": $0] }]
+            ]
+            let path = reader.dsh.appendingPathComponent(id + ".json")
+            try JSONSerialization.data(withJSONObject: root).write(to: path)
+            try FileManager.default.setAttributes([.modificationDate: start], ofItemAtPath: path.path)
+        }
+        try writeDSH(active: false)
+        let a = reader.scan(at: start)
+        check(
+            a.issues.isEmpty && a.sessions.count == 2 && a.sessions.allSatisfy { $0.phase == .ready },
+            "read both fixtures")
+        let dsh = a.sessions.first { $0.client == .dsh }!
+        let name = String(repeating: "多任务长标题", count: 11)
+        let payload: [String: Any] = [
+            "record": [
+                "identity": ["cwd": "/tmp"],
+                "rows": [
+                    "title": ["val": name],
+                    "turnOutline": ["val": ["turns": [["seq": 1, "response": "是否继续？"]]]],
+                ],
+            ]
+        ]
+        let fullName = try reader.parseDSH(
+            id: id, data: JSONSerialization.data(withJSONObject: payload), date: start, now: start)
+        check(fullName?.title == name, "long titles reach the panel intact")
+        check(
+            Delivery(dsh)?.arguments.contains("read-only") == true
+                && Delivery(dsh)?.arguments.contains("ask") == true
+                && Delivery(dsh)?.arguments.last == "继续", "DSH mode")
+        try writeDSH(active: true)
+        sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
+        let b = reader.scan(at: start)
+        check(b.sessions.count == 1 && b.sessions[0].phase == .question, "queued Codex and pending DSH")
+        try writeDSH(active: false, open: true)
+        check(reader.scan(at: start).sessions.first?.phase == .running, "active DSH")
+        check(reader.scan(at: deadline).sessions.first?.phase == .stalled, "stalled DSH")
+        try writeDSH(active: false, kind: "interrupted")
+        check(reader.scan(at: start).sessions.isEmpty, "ignore closed interrupted DSH turn")
+        let shadow = UUID().uuidString
+        let independent = UUID().uuidString
+        sql(
+            "state_5.sqlite",
+            """
+            ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT;
+            INSERT INTO threads VALUES('\(shadow)','/tmp','Demo',0,'user',1800000000,'\(uuid)');
+            INSERT INTO threads VALUES('\(independent)','/tmp','Demo',0,'user',1800000000,NULL);
+            """)
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        sql(
+            "thread_history_1.sqlite",
+            """
+            INSERT INTO thread_turns VALUES('\(shadow)','turn1','completed',1799999900,1800000000,NULL,1);
+            INSERT INTO thread_turns VALUES('\(independent)','other','completed',1799999900,1800000000,NULL,1);
+            """)
+        func codexKeys() -> Set<String> {
+            Set(reader.scan(at: start).sessions.filter { $0.client == .codex }.map(\.key))
+        }
+        check(
+            codexKeys() == [uuid, independent],
+            "suppress shared attached turn, keep independent same-title conversations")
+        sql(
+            "thread_history_1.sqlite",
+            """
+            INSERT INTO thread_turns VALUES('\(uuid)','main-next','interrupted',1799999900,1800000000,NULL,4);
+            INSERT INTO thread_turns VALUES('\(independent)','failure','failed',1799999900,1800000000,NULL,2);
+            """)
+        check(codexKeys() == [independent], "ignore interrupted parent and its historical mirror, retain failures")
+        sql(
+            "thread_history_1.sqlite",
+            """
+            INSERT INTO thread_turns VALUES('\(shadow)','independent-turn','inProgress',1800000000,NULL,NULL,3);
+            """)
+        check(
+            codexKeys() == [independent, shadow], "attached conversation with an independent final turn survives")
+        var stopped = RelayState()
+        let interrupted = fixture(.stopped)
+        stopped.arm(running, now: start)
+        let ignored = stopped.process(Snapshot(sessions: [interrupted]), now: deadline)
+        check(
+            ignored.alerts.isEmpty && stopped.armed.isEmpty && stopped.deadlines.isEmpty,
+            "no alerts or timers for user stop")
+        print("\(count) checks passed. Synthetic sessions only, no delivery.")
+        if CommandLine.arguments.contains("--timer") {
+            var timerState = RelayState()
+            let now = Date()
+            // The initial observation should precede manual arming, just like the UI.
+            timerState.minutes = 1
+            _ = timerState.process(snapshot, now: now)
+            timerState.arm(ready, now: now)
+            try storage.save(timerState)
+            timerState = try storage.read()
+            var dispatches = 0
+            repeat {
+                let time = Date()
+                for job in timerState.process(snapshot, now: time).eligible {
+                    check(time.timeIntervalSince(now) >= 60, "no early delivery")
+                    if timerState.claim(job, current: snapshot, now: time) { dispatches += 1 }
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date().timeIntervalSince(now) < 61
+            check(dispatches == 1, "one eligible event after one minute")
+            print("Wall timer passed: 60 s, exactly one simulated handoff")
+        }
+    }
+}
