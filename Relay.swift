@@ -4,18 +4,17 @@ import Foundation
 struct PanelSize {
     let dimensions: CGSize
     init(availableHeight: CGFloat) {
-        dimensions = CGSize(width: 432, height: min(660, max(360, availableHeight - 56)))
+        dimensions = CGSize(width: 432, height: min(816, max(360, availableHeight - 56)))
     }
 }
 
 struct PageLayout {
-    let count: Int
+    static let pageSize = 6
     let pages: Int
     let index: Int
     let range: Range<Int>
-    init(height: CGFloat, total: Int, requested: Int) {
-        // Reserve the page controls, two title lines and the card's action row.
-        count = max(1, Int((height - 24) / 146))
+    init(total: Int, requested: Int) {
+        let count = Self.pageSize
         pages = max(1, (total + count - 1) / count)
         index = min(max(requested, 0), pages - 1)
         range = index * count..<min((index + 1) * count, total)

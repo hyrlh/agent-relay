@@ -178,8 +178,8 @@ struct Panel: View {
                 }.frame(maxWidth: .infinity)
                 Spacer()
             } else {
-                GeometryReader { proxy in
-                    let layout = PageLayout(height: proxy.size.height, total: list.count, requested: page)
+                Group {
+                    let layout = PageLayout(total: list.count, requested: page)
                     VStack(spacing: 8) {
                         HStack {
                             Text("第 \(layout.range.lowerBound+1)–\(layout.range.upperBound) 条，共 \(list.count) 条")
@@ -201,7 +201,7 @@ struct Panel: View {
                             VStack(spacing: 8) {
                                 ForEach(Array(list[layout.range])) { session in card(session) }
                             }.padding(1)
-                        }.id("\(filter)-\(layout.index)-\(layout.count)")
+                        }.id("\(filter)-\(layout.index)")
                     }
                 }
             }
@@ -227,12 +227,18 @@ struct Panel: View {
 
     private func card(_ s: Session) -> some View {
         let armed = monitor.state.armed.contains(s.ticket)
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(s.client.rawValue).font(.system(size: 11, weight: .semibold))
                 Text(String(s.key.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
                     .secondary)
                 Spacer()
+                if !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(shortTime(d.timeIntervalSince(context.date)))
+                            .font(.caption).monospacedDigit().foregroundStyle(armed ? accent : .secondary)
+                    }
+                }
                 Text(s.phase.rawValue).foregroundStyle(s.phase.tint).font(.caption.weight(.semibold))
                     .padding(.vertical, 3).padding(.horizontal, 8).background(
                         s.phase.tint.opacity(0.1), in: Capsule())
@@ -249,16 +255,7 @@ struct Panel: View {
             HStack(spacing: 8) {
                 Text(explanation(s)).foregroundStyle(armed ? accent : .secondary)
                 Spacer()
-                if !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(shortTime(d.timeIntervalSince(context.date)))
-                            .monospacedDigit().foregroundStyle(armed ? accent : .secondary)
-                    }
-                }
-            }.font(.caption)
-            HStack(spacing: 8) {
                 Button("详情") { expanded = s.event }.buttonStyle(.link)
-                Spacer()
                 if armed {
                     Button("取消预约") {
                         monitor.state.cancel(s)
@@ -290,7 +287,8 @@ struct Panel: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }.controlSize(.small).font(.caption)
-        }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        }.padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12).stroke(
                     armed ? accent : Color.secondary.opacity(0.15), lineWidth: 1))
