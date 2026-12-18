@@ -197,7 +197,13 @@ struct Reader {
             : titles.compactMap(Signal.consentPhrase).first
         var phase: Phase
         var reason: String
-        if let phrase {
+        let check =
+            questions.isEmpty && completed && row[0] == finalID && (row[5].isEmpty || row[5] == "[]")
+            ? ProjectCheck.match(row[4]) : nil
+        if let check {
+            phase = .projectCheck
+            reason = "完整匹配单项只读请求「\(check.rawValue)」。仅在提问前已有对应授权时自动答复。"
+        } else if let phrase {
             phase = .approval
             reason = (questions.isEmpty ? "正文" : "问题标题") + "含请求用语「\(phrase)」，尚未核实系统审批。"
         } else if !questions.isEmpty {
@@ -231,7 +237,7 @@ struct Reader {
         var info = Evidence(
             reason: reason, askedAt: timestamp(row[3], now: now) ?? timestamp(row[2], now: now),
             inputAt: timestamp(later[1], now: now), questionCount: questions.count,
-            laterTools: Int(later[2]) ?? 0, superseded: superseded)
+            laterTools: Int(later[2]) ?? 0, superseded: superseded, check: superseded ? nil : check)
         info.identify(row[0] + "/" + row[1] + "/" + row[5])
         return (phase, info)
     }
@@ -360,11 +366,25 @@ struct Reader {
                 && (val("goal")["current"] is NSNull)
             phase = signal.actionable && !certain ? .question : signal
             if phase.needsAttention {
+                let check = phase == .projectCheck ? ProjectCheck.match(response) : nil
                 let reason =
-                    Signal.consentPhrase(String(response.suffix(400))).map {
+                    check.map { "DSH 单项只读请求「\($0.rawValue)」，需要提问前已授予的项目权限。" }
+                    ?? Signal.consentPhrase(String(response.suffix(400))).map {
                         "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
                     } ?? "根据 DSH 最近一轮的回复摘要判断。"
-                evidence = Evidence(reason: reason)
+                if let check {
+                    // The cache timestamp alone cannot distinguish an old turn being re-indexed.
+                    let ms = val("sessionListMetadata")["lastPromptAt"] as? NSNumber
+                    if let ms, ms.doubleValue >= 1_000_000_000_000,
+                        let started = timestamp(ms.stringValue, now: now), started <= date
+                    {
+                        evidence = Evidence(reason: reason, askedAt: date, check: check, turnStart: started)
+                    } else {
+                        evidence = Evidence(reason: "缺少可靠的轮次时间，仅提醒。")
+                    }
+                } else {
+                    evidence = Evidence(reason: reason)
+                }
                 evidence?.identify(response)
             }
         }

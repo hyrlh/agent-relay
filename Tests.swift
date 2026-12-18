@@ -397,6 +397,9 @@ enum RelayTests {
         check(Signal.classify("我已经完成提交，是否继续分析？") == .followUp, "contextual continuation needs review")
         check(Signal.classify("当前没有权限问题，是否继续？") == .followUp, "absence of permissions problem")
         check(Signal.classify("是否允许我删除这些文件？") == .approval, "approval intent")
+        check(
+            Signal.classify("是否允许我执行 git status？").rawValue == "只读请求",
+            "recognize a single read-only project request separately")
         check(Signal.classify("请选择需要分析的发布版本？") == .question, "version question")
         check(
             Delivery(fixture(.choice)) == nil && Delivery(fixture(.pendingApproval)) == nil
@@ -501,6 +504,180 @@ enum RelayTests {
             "prioritize native DSH request")
         let selecting = try dshStatus(false, [["id": "a", "options": ["one", "two"]]])
         check(selecting?.phase == .choice, "active DSH options")
+        let project = folder.appendingPathComponent("sample-project")
+        let second = folder.appendingPathComponent("other-project")
+        for dir in [project, second] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let scope = ProjectScope(client: .codex, directory: project.path)!
+        let dshScope = ProjectScope(client: .dsh, directory: project.path)!
+        check(
+            ProjectScope(client: .codex, directory: "/tmp") != nil
+                && ProjectScope(client: .codex, directory: "/tmp")
+                    == ProjectScope(client: .codex, directory: "/private/tmp"),
+            "macOS directory aliases resolve to the same scope")
+        let alias = folder.appendingPathComponent("sample-link")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: project)
+        check(
+            ProjectScope(client: .codex, directory: alias.path) == scope, "project link targets the same directory"
+        )
+        try FileManager.default.moveItem(at: alias, to: folder.appendingPathComponent("old-link"))
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: second)
+        check(
+            ProjectScope(client: .codex, directory: alias.path) != scope,
+            "retargeting a link cannot inherit an existing grant")
+        check(ProjectScope(client: .codex, directory: project.path + "\u{0}suffix") == nil, "reject embedded NUL")
+        check(scope != dshScope, "separate clients")
+        check(
+            ProjectScope(client: .codex, directory: "/") == nil
+                && ProjectScope(client: .codex, directory: "relative") == nil, "no unscoped approvals")
+        for kind in ProjectCheck.allCases {
+            let q = "是否允许我执行 \(kind.rawValue)？"
+            check(ProjectCheck.match(q) == kind, "exact prompt")
+            check(ProjectCheck.match("May I run \u{60}\(kind.rawValue)\u{60}?") == kind, "quoted single command")
+            check(!Signal.distinctInput(kind.reply), "avoid automated input loop")
+            check(ProjectCheck.match("是否允许我执行 \(kind.rawValue) && echo other？") == nil, "compound action")
+            check(ProjectCheck.match("是否允许我执行 \(kind.rawValue) --help？") == nil, "extra arguments")
+            check(ProjectCheck.match("附加说明\n" + q) == nil, "no arbitrary context")
+            check(Signal.classify(q, hasQuestion: true) != .projectCheck, "do not accept a structured approval")
+        }
+        func projectPrompt(
+            _ kind: ProjectCheck = .status, client: Client = .codex, dir: URL? = nil,
+            time: Date? = nil, request: String = "q1"
+        ) -> Session {
+            let stamp = time ?? start
+            return Session(
+                client: client, key: client == .codex ? uuid : id, turn: "grant", title: "test",
+                phase: .projectCheck, changed: stamp, cwd: (dir ?? project).path, revision: "r1",
+                evidence: Evidence(
+                    reason: "test", askedAt: stamp, requestKey: request, check: kind, turnStart: stamp))
+        }
+        let prompt = projectPrompt()
+        let projectSnapshot = Snapshot(sessions: [prompt])
+        var rules = RelayState()
+        let before = start.addingTimeInterval(-10)
+        _ = rules.process(Snapshot(), now: before)
+        check(Delivery(prompt, policy: rules) == nil, "no implicit grant")
+        rules.grantFuture(.status, in: scope, now: before)
+        rules.grantFuture(.status, in: scope, now: before)
+        let grant = rules.grant(.status, in: scope)!
+        check(rules.projectGrants?.count == 1, "one grant per action and scope")
+        check(rules.reply(for: projectPrompt(time: before)) == nil, "no retroactive approval")
+        check(rules.reply(for: projectPrompt(.latest)) == nil, "separate actions")
+        check(rules.reply(for: projectPrompt(dir: second)) == nil, "separate directories")
+        check(rules.reply(for: projectPrompt(client: .dsh)) == nil, "separate clients")
+        check(
+            rules.reply(for: fixture(.pendingApproval)) == nil && rules.reply(for: fixture(.approval)) == nil,
+            "no native or generic approvals")
+        rules.grantFuture(.diff, in: dshScope, now: before)
+        let dshCommand = Delivery(projectPrompt(.diff, client: .dsh), policy: rules)
+        check(
+            dshCommand?.arguments.last == ProjectCheck.diff.reply
+                && dshCommand?.arguments.contains("read-only") == true, "DSH limited action")
+        _ = rules.process(projectSnapshot, now: start)
+        check(
+            rules.process(projectSnapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty,
+            "do not act before deadline")
+        try storage.save(rules)
+        let serialized = try String(contentsOf: storage.file, encoding: .utf8)
+        check(!serialized.contains("sample-project"), "no directory saved in grant")
+        var authorized = try storage.read()
+        check(
+            authorized.process(projectSnapshot, now: deadline).eligible.count == 1, "permission survives restart")
+        let command = Delivery(prompt, policy: authorized)!
+        var swapped = rules
+        swapped.grantFuture(.status, in: ProjectScope(client: .codex, directory: second.path)!, now: before)
+        let movedPrompt = projectPrompt(dir: second)
+        let movedSnapshot = Snapshot(sessions: [movedPrompt])
+        check(
+            swapped.process(movedSnapshot, now: deadline).eligible.isEmpty,
+            "countdown cannot transfer to an independently authorized directory")
+        check(
+            !swapped.claim(movedPrompt, current: movedSnapshot, now: deadline),
+            "reject cross-project countdown reuse")
+        check(
+            command.arguments.last == "同意仅执行 git status。" && command.grantID == grant.id,
+            "delivery tied to original rule")
+        let logEntry = Decision(prompt, delivery: command, deadline: deadline, now: deadline)
+        check(logEntry.grantID == grant.id && logEntry.trigger == "项目预授权", "audit grant id")
+        check(authorized.claim(prompt, current: projectSnapshot, now: deadline), "valid grant")
+        check(!authorized.claim(prompt, current: projectSnapshot, now: deadline), "cannot deliver twice")
+        var cancelled = rules
+        cancelled.revoke(grant, in: projectSnapshot)
+        check(
+            cancelled.scheduledAutomatically.isEmpty && cancelled.reply(for: prompt) == nil, "immediate revocation"
+        )
+        cancelled.grantFuture(.status, in: scope, now: deadline)
+        check(
+            !cancelled.claim(prompt, current: projectSnapshot, now: deadline),
+            "re-enabling cannot revive an old request")
+        var changed = rules
+        check(
+            !changed.claim(prompt, current: Snapshot(sessions: [projectPrompt(.diff)]), now: deadline),
+            "changed action")
+        changed = rules
+        check(
+            !changed.claim(prompt, current: Snapshot(sessions: [projectPrompt(request: "q2")]), now: deadline),
+            "changed prompt")
+        var takeover = rules
+        _ = takeover.process(Snapshot(sessions: [running]), now: deadline)
+        check(takeover.scheduledAutomatically.isEmpty, "manual reply cancels grant timer")
+        sql("state_5.sqlite", "UPDATE threads SET cwd='\(project.path)' WHERE id='\(uuid)';")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_turns VALUES('\(uuid)','policy','completed',1799999999,1800000000,'policy1',20);
+            INSERT INTO thread_items VALUES('\(uuid)','policy','policy1','agentMessage',
+              '{"phase":"final_answer","text":"是否允许我执行 git status？"}',21,1800000000000,1800000000000,21);
+            """)
+        let scanned = latest()
+        check(
+            scanned.phase == .projectCheck && rules.matchingGrant(for: scanned)?.id == grant.id,
+            "match completed Codex turn")
+        sql(historyFile, "UPDATE thread_turns SET status='inProgress',completed_at=NULL WHERE turn_id='policy';")
+        check(Delivery(latest(), policy: rules) == nil, "never reply to in-progress turn")
+        sql(
+            historyFile,
+            "UPDATE thread_turns SET status='completed', completed_at=1800000000 WHERE turn_id='policy';")
+        sql(
+            historyFile,
+            "UPDATE thread_items SET item_json=json_set(item_json,'$.questions',json('[{\"title\":\"是否允许我执行 git status？\"}]')) WHERE item_id='policy1';"
+        )
+        check(Delivery(latest(), policy: rules) == nil, "structured permission excluded from project grants")
+        func readDSHCheck(startMS: Int64?, text: String, busy: Bool = false) throws -> Session {
+            var rows: [String: Any] = [
+                "approvalState": ["val": ["turnOpen": false]],
+                "turnBoundary": ["val": ["lastTurn": 2, "lastStepBoundary": ["kind": "end"]]],
+                "turnOutline": ["val": ["turns": [["seq": 11, "turn": 2, "response": text]]]],
+                "userQuestions": ["val": ["questions": ["active": []]]],
+                "goal": ["val": ["current": NSNull()]],
+                "inbox": ["val": ["queues": ["0": []], "claim": ["pending": []]]],
+                "sessionStats": ["val": ["pendingCalls": busy ? ["pending": 1] : [:]]],
+                "actionCards": ["val": ["pendingStatus": [String: Int]()]],
+            ]
+            if let startMS { rows["sessionListMetadata"] = ["val": ["lastPromptAt": startMS]] }
+            let data = try JSONSerialization.data(withJSONObject: [
+                "record": ["identity": ["cwd": project.path], "rows": rows]
+            ])
+            return try reader.parseDSH(id: id, data: data, date: start, now: start)!
+        }
+        let askDiff = "是否允许我执行 git diff？"
+        let matched = try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff)
+        check(rules.matchingGrant(for: matched)?.check == .diff, "DSH complete turn matches its own grant")
+        for rejected in [
+            try readDSHCheck(startMS: nil, text: askDiff),
+            try readDSHCheck(startMS: 1_799_999_980_000, text: askDiff),
+            try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff, busy: true),
+            try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff + " 并发布"),
+        ] {
+            check(Delivery(rejected, policy: rules) == nil, "no DSH stale, uncertain, busy or composite grant")
+        }
+        try FileManager.default.moveItem(at: project, to: folder.appendingPathComponent("renamed-original"))
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        check(
+            rules.matchingGrant(for: prompt) == nil
+                && !rules.claim(prompt, current: projectSnapshot, now: deadline),
+            "directory replacement invalidates grant")
         print("\(count) checks passed. Synthetic sessions only, no delivery.")
         if CommandLine.arguments.contains("--timer") {
             var timerState = RelayState()

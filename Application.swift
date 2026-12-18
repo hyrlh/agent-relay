@@ -99,7 +99,7 @@ final class Application: NSObject, NSApplicationDelegate {
             snap.sessions.append(
                 Session(
                     client: e.0, key: "demo-00\(4801+n)", turn: "1", title: e.2, phase: e.1,
-                    changed: date.addingTimeInterval(-482 - Double(n)), cwd: "", revision: ""))
+                    changed: date.addingTimeInterval(-482 - Double(n)), cwd: n == 2 ? "/tmp" : "", revision: ""))
         }
         snap.sessions[2].evidence = Evidence(
             reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1, laterTools: 2)

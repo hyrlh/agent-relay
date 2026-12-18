@@ -31,6 +31,7 @@ enum Phase: String, Codable {
     case running = "进行中"
     case ready = "等待继续"
     case format = "格式选择"
+    case projectCheck = "只读请求"
     case pendingApproval = "等待审批"
     case approval = "疑似需授权"
     case choice = "等待选择"
@@ -41,7 +42,7 @@ enum Phase: String, Codable {
     case stopped = "已中断"
     case done = "已完成"
     var needsAttention: Bool { self != .running && self != .done && self != .stopped }
-    var actionable: Bool { self == .ready || self == .format }
+    var actionable: Bool { self == .ready || self == .format || self == .projectCheck }
     var reply: String? {
         switch self {
         case .ready: return "继续"
@@ -49,6 +50,74 @@ enum Phase: String, Codable {
         default: return nil
         }
     }
+}
+
+// A rule supplies a previously chosen, specific answer to a complete chat question.
+// Never interpret command lines, option text, or a pending native permission request.
+enum ProjectCheck: String, Codable, CaseIterable {
+    case status = "git status"
+    case diff = "git diff"
+    case latest = "git log -1"
+
+    var name: String {
+        switch self {
+        case .status: return "Git 状态"
+        case .diff: return "未暂存差异"
+        case .latest: return "最近一次提交"
+        }
+    }
+    var reply: String { "同意仅执行 \(rawValue)。" }
+    static func match(_ text: String) -> Self? {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prompt.last == "?" || prompt.last == "？" else { return nil }
+        let body = String(prompt.dropLast())
+        for check in allCases {
+            if ["可以查看\(check.name)吗", "是否允许我查看\(check.name)", "是否允许我查看当前项目的\(check.name)"].contains(body) {
+                return check
+            }
+            for cmd in [check.rawValue, "\u{60}\(check.rawValue)\u{60}"] {
+                if [
+                    "是否允许我执行 \(cmd)", "可以执行 \(cmd) 吗", "是否允许执行 \(cmd)",
+                    "May I run \(cmd)", "Can I run \(cmd)",
+                ].contains(body) {
+                    return check
+                }
+            }
+        }
+        return nil
+    }
+}
+
+struct ProjectScope: Codable, Hashable {
+    let client: Client
+    let digest: String
+    private static func canonical(_ input: String) -> String? {
+        guard input.hasPrefix("/"), !input.utf8.contains(0),
+            let resolved = realpath(input, nil)
+        else { return nil }
+        defer { free(resolved) }
+        return String(validatingUTF8: resolved)
+    }
+    init?(client: Client, directory: String) {
+        let fm = FileManager.default
+        guard let path = Self.canonical(directory), let home = Self.canonical(fm.homeDirectoryForCurrentUser.path),
+            path != "/", path != home,
+            let attributes = try? fm.attributesOfItem(atPath: path),
+            attributes[.type] as? FileAttributeType == .typeDirectory,
+            let device = attributes[.systemNumber] as? NSNumber,
+            let inode = attributes[.systemFileNumber] as? NSNumber
+        else { return nil }
+        self.client = client
+        let identifier = "\(device):\(inode):\(path)"
+        digest = SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct ProjectGrant: Codable, Identifiable {
+    let id: UUID
+    let scope: ProjectScope
+    let check: ProjectCheck
+    let enabledAt: Date
 }
 
 // Keep diagnostic metadata in memory only. Persistent keys never include the message or answer.
@@ -60,6 +129,8 @@ struct Evidence {
     var laterTools = 0
     var superseded = false
     var requestKey: String?
+    var check: ProjectCheck?
+    var turnStart: Date?
 
     mutating func identify(_ identity: String) {
         requestKey = SHA256.hash(data: Data(identity.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -77,11 +148,15 @@ struct Session: Identifiable {
     let revision: String
     var hasDistinctInput = false
     var evidence: Evidence?
+    var projectScope: ProjectScope? { ProjectScope(client: client, directory: cwd) }
     var id: String { client.rawValue + "/" + key }
     var ticket: String { id + "/" + turn }
     var legacyEvent: String { ticket + "/" + phase.rawValue }
     var event: String {
         guard let key = evidence?.requestKey, evidence?.superseded != true else { return legacyEvent }
+        if phase == .projectCheck, let check = evidence?.check {
+            return legacyEvent + "/" + key + "/" + check.rawValue
+        }
         return legacyEvent + "/" + key
     }
     var timerOrigin: Date {
@@ -96,6 +171,7 @@ enum Signal {
         guard let text else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !value.isEmpty && value != "继续" && value != "markdown"
+            && !ProjectCheck.allCases.contains { $0.reply.lowercased() == value }
     }
 
     // Match an actual request for consent, not descriptions of a permission, release or past commit.
@@ -114,6 +190,7 @@ enum Signal {
 
     static func classify(_ text: String, hasQuestion: Bool = false) -> Phase {
         let msg = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hasQuestion && ProjectCheck.match(msg) != nil { return .projectCheck }
         let end = String(msg.suffix(400)).lowercased()
         let asks =
             hasQuestion || end.hasSuffix("?") || end.hasSuffix("？")
@@ -170,16 +247,57 @@ struct RelayState: Codable {
     var automaticEnabled: Bool?
     var autoTickets: Set<String>?
     var defaultUsed: Set<String>?
+    var projectGrants: [ProjectGrant]?
+    // A pending reply is tied to the original grant, even if another directory
+    // also allows the very same check.
+    var scheduledGrants: [String: UUID]?
     var automatic: Bool { automaticEnabled ?? true }
     var scheduledAutomatically: Set<String> { autoTickets ?? [] }
+    func grant(_ check: ProjectCheck, in scope: ProjectScope) -> ProjectGrant? {
+        projectGrants?.first { $0.scope == scope && $0.check == check }
+    }
+    mutating func grantFuture(_ check: ProjectCheck, in scope: ProjectScope, now: Date) {
+        guard grant(check, in: scope) == nil else { return }
+        let rule = ProjectGrant(id: UUID(), scope: scope, check: check, enabledAt: now)
+        projectGrants = (projectGrants ?? []) + [rule]
+    }
+    mutating func revoke(_ grant: ProjectGrant, in snapshot: Snapshot) {
+        projectGrants?.removeAll { $0.id == grant.id }
+        for s in snapshot.sessions where scheduledGrants?[s.ticket] == grant.id {
+            skip(s)
+        }
+        for (ticket, id) in scheduledGrants ?? [:] where id == grant.id {
+            autoTickets?.remove(ticket)
+            scheduledGrants?.removeValue(forKey: ticket)
+        }
+    }
+    func matchingGrant(for s: Session) -> ProjectGrant? {
+        guard s.phase == .projectCheck, let info = s.evidence, let check = info.check,
+            info.questionCount == 0, info.requestKey != nil, !info.superseded, info.inputAt == nil,
+            let askedAt = info.askedAt, let scope = s.projectScope, let rule = grant(check, in: scope),
+            askedAt > rule.enabledAt, s.client != .dsh || (info.turnStart ?? .distantPast) > rule.enabledAt
+        else { return nil }
+        return rule
+    }
+    func reply(for s: Session) -> String? {
+        guard automatic && !paused else { return nil }
+        if s.phase != .projectCheck { return s.phase.reply }
+        guard let rule = matchingGrant(for: s) else { return nil }
+        if scheduledAutomatically.contains(s.ticket), scheduledGrants?[s.ticket] != rule.id { return nil }
+        return rule.check.reply
+    }
     mutating func setAutomatic(_ enabled: Bool, now: Date) {
         automaticEnabled = enabled
         automaticFrom = now
-        if !enabled { autoTickets = [] }
+        if !enabled {
+            autoTickets = []
+            scheduledGrants = nil
+        }
     }
 
     mutating func skip(_ s: Session) {
         guard autoTickets?.remove(s.ticket) != nil else { return }
+        scheduledGrants?.removeValue(forKey: s.ticket)
         // Keep the event in seen so the next scan cannot restart this countdown.
         deadlines.removeValue(forKey: s.event)
         overdue.remove(s.event)
@@ -191,6 +309,7 @@ struct RelayState: Codable {
     mutating func pause() {
         paused = true
         autoTickets = []
+        scheduledGrants = nil
     }
 
     struct Update {
@@ -214,10 +333,12 @@ struct RelayState: Codable {
         }
         // Keep only verified automatic countdowns. Legacy manual flags are never decoded.
         let valid = rows.filter { s in
-            automatic && s.phase.actionable && seen.contains(s.event) && !hidden.contains(s.event)
+            reply(for: s) != nil && seen.contains(s.event) && !hidden.contains(s.event)
                 && deadlines[s.event] != nil && !spent.contains(s.ticket) && snapshot.issues[s.client] == nil
         }
         autoTickets?.formIntersection(valid.map(\.ticket))
+        let retained = scheduledAutomatically
+        scheduledGrants = scheduledGrants?.filter { retained.contains($0.key) }
         let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
         func keep(_ key: String) -> Bool {
             events.contains(key) || unavailable.contains(where: key.hasPrefix)
@@ -231,15 +352,20 @@ struct RelayState: Codable {
             if seen.insert(s.event).inserted {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
                 if automatic, let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
-                    s.phase.actionable, !spent.contains(s.ticket),
+                    reply(for: s) != nil, !spent.contains(s.ticket),
                     defaultUsed?.contains(s.id) != true || s.hasDistinctInput, snapshot.issues[s.client] == nil
                 {
+                    if s.phase == .projectCheck {
+                        guard let rule = matchingGrant(for: s) else { continue }
+                        if scheduledGrants == nil { scheduledGrants = [:] }
+                        scheduledGrants?[s.ticket] = rule.id
+                    }
                     autoTickets = scheduledAutomatically.union([s.ticket])
                 }
                 result.alerts.append(s)
             }
             guard let limit = deadlines[s.event], now >= limit else { continue }
-            if s.phase.actionable && scheduledAutomatically.contains(s.ticket) && !spent.contains(s.ticket) {
+            if scheduledAutomatically.contains(s.ticket) && reply(for: s) != nil && !spent.contains(s.ticket) {
                 result.eligible.append(s)
             } else if !spent.contains(s.ticket) && overdue.insert(s.event).inserted
                 && !result.alerts.contains(where: { $0.id == s.id })
@@ -251,10 +377,12 @@ struct RelayState: Codable {
     }
     // This mutation must be durably saved BEFORE invoking the client. No automatic retries.
     mutating func claim(_ s: Session, current: Snapshot, now: Date) -> Bool {
+        defer { scheduledGrants?.removeValue(forKey: s.ticket) }
         guard automatic, !paused, scheduledAutomatically.contains(s.ticket), !spent.contains(s.ticket),
             !hidden.contains(s.event), current.issues[s.client] == nil,
             let limit = deadlines[s.event], now >= limit,
-            s.phase.actionable, let live = current.sessions.first(where: { $0.id == s.id }),
+            let answer = reply(for: s), let live = current.sessions.first(where: { $0.id == s.id }),
+            reply(for: live) == answer,
             live.event == s.event, live.revision == s.revision, live.cwd == s.cwd,
             live.changed == s.changed, live.hasDistinctInput == s.hasDistinctInput
         else {
@@ -298,6 +426,7 @@ struct Decision: Codable, Identifiable {
     let action: String
     let reason: String
     let trigger: String
+    let grantID: UUID?
     let deadline: Date
     let at: Date
     var result: String?
@@ -310,7 +439,8 @@ struct Decision: Codable, Identifiable {
         turn = s.turn
         action = delivery.reply
         reason = s.phase.rawValue
-        trigger = "默认到时"
+        grantID = delivery.grantID
+        trigger = grantID == nil ? "默认到时" : "项目预授权"
         self.deadline = deadline
         at = now
     }

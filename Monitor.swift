@@ -93,7 +93,7 @@ final class Monitor: ObservableObject {
             }
             for session in changes.eligible {
                 let fresh = await Task.detached(priority: .utility) { Reader().scan() }.value
-                guard let command = Delivery(session),
+                guard let command = Delivery(session, policy: state),
                     let deadline = state.deadlines[session.event],
                     state.claim(session, current: fresh, now: Date())
                 else {

@@ -7,10 +7,12 @@ struct Delivery {
     let client: Client
 
     let reply: String
+    let grantID: UUID?
 
-    init?(_ s: Session) {
-        guard let action = s.phase.reply, s.cwd.hasPrefix("/") else { return nil }
+    init?(_ s: Session, policy: RelayState = RelayState()) {
+        guard let action = policy.reply(for: s), s.cwd.hasPrefix("/") else { return nil }
         reply = action
+        grantID = policy.matchingGrant(for: s)?.id
         client = s.client
         switch s.client {
         case .codex:
