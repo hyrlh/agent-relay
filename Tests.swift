@@ -27,7 +27,7 @@ enum RelayTests {
         let snapshot = Snapshot(sessions: [ready])
         func schedule() -> RelayState {
             var state = RelayState()
-            state.arm(running, now: start.addingTimeInterval(-800))
+            _ = state.process(Snapshot(sessions: [running]), now: start.addingTimeInterval(-800))
             _ = state.process(snapshot, now: start)
             return state
         }
@@ -37,6 +37,15 @@ enum RelayTests {
         check(base.process(snapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "59:59")
         check(base.process(snapshot, now: deadline).eligible.count == 1, "60:00")
         let storage = Storage(file: folder.appendingPathComponent("state.json"))
+        // Older versions persisted manual and automatic reservations together.
+        var legacyManual = try JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as! [String: Any]
+        legacyManual["armed"] = [ready.ticket]
+        legacyManual["autoTickets"] = []
+        var upgraded = try JSONDecoder().decode(
+            RelayState.self, from: JSONSerialization.data(withJSONObject: legacyManual))
+        check(
+            upgraded.process(snapshot, now: deadline).eligible.isEmpty, "obsolete manual reservation must not send"
+        )
         try storage.save(base)
         var restored = try storage.read()
         check(restored.deadlines[ready.event] == deadline, "deadline restored")
@@ -44,8 +53,7 @@ enum RelayTests {
         try storage.save(restored)
         var later = try storage.read()
         check(later.process(snapshot, now: deadline.addingTimeInterval(60)).eligible.isEmpty, "no repeat")
-        later.arm(ready, now: deadline)
-        check(later.armed.isEmpty, "spent ticket cannot be re-armed")
+        check(later.scheduledAutomatically.isEmpty, "spent ticket cannot be scheduled again")
         let stored = try String(contentsOf: storage.file, encoding: .utf8)
         check(!stored.contains("private-title-sample") && !stored.contains("tmp"), "no title or path in history")
         var paused = schedule()
@@ -66,15 +74,16 @@ enum RelayTests {
             "unreadable state")
         r = schedule()
         _ = r.process(Snapshot(sessions: [fixture(.running, "two")]), now: start)
-        check(r.armed.isEmpty, "manual takeover")
+        check(r.scheduledAutomatically.isEmpty, "manual takeover")
         var old = RelayState()
         _ = old.process(snapshot, now: deadline)
-        old.arm(ready, now: deadline)
         check(old.process(snapshot, now: deadline).eligible.isEmpty, "no instant replay")
         for phase in [Phase.approval, .question, .failed, .stopped, .stalled, .done] {
             var s = schedule()
             let next = Snapshot(sessions: [fixture(phase)])
-            check(s.process(next, now: deadline).eligible.isEmpty && s.armed.isEmpty, "blocked phase")
+            check(
+                s.process(next, now: deadline).eligible.isEmpty && s.scheduledAutomatically.isEmpty,
+                "blocked phase")
             check(Delivery(fixture(phase)) == nil, "disallow dispatch")
         }
         check(Signal.classify("是否继续？") == .ready, "simple continuation")
@@ -95,7 +104,7 @@ enum RelayTests {
         check(Signal.distinctInput("please inspect the logs"), "new independent prompt")
         var defaults = RelayState()
         _ = defaults.process(snapshot, now: start)
-        check(defaults.armed.isEmpty, "upgrade excludes existing questions")
+        check(defaults.scheduledAutomatically.isEmpty, "upgrade excludes existing questions")
         func fresh(_ phase: Phase, _ tag: String, _ at: Date, distinct: Bool = false) -> Session {
             Session(
                 client: .codex, key: uuid, turn: tag, title: "test", phase: phase, changed: at, cwd: "/tmp",
@@ -107,13 +116,42 @@ enum RelayTests {
         _ = defaults.process(current, now: asked)
         check(defaults.scheduledAutomatically == [request.ticket], "automatic scheduling for new requests")
         check(defaults.process(current, now: deadline).eligible.isEmpty, "wait full 60 minutes")
+        let other = Session(
+            client: .dsh, key: "session-" + uuid, turn: "two", title: "other", phase: .format, changed: asked,
+            cwd: "/tmp", revision: "v")
+        let both = Snapshot(sessions: [request, other])
+        var multi = defaults
+        _ = multi.process(both, now: asked)
+        check(
+            multi.scheduledAutomatically == [request.ticket, other.ticket],
+            "all eligible clients scheduled without manual setup")
+        multi.skip(request)
+        try storage.save(multi)
+        multi = try storage.read()
+        let onlyOther = multi.process(both, now: asked.addingTimeInterval(3600))
+        check(
+            onlyOther.eligible.map(\.ticket) == [other.ticket] && multi.deadlines[request.event] == nil,
+            "skip survives restart and does not affect other clients")
+        check(
+            !multi.claim(request, current: both, now: asked.addingTimeInterval(3600)), "cannot dispatch after skip"
+        )
+        check(
+            multi.claim(other, current: both, now: asked.addingTimeInterval(3600)), "unskipped client still sends")
         var disabled = defaults
         disabled.setAutomatic(false, now: deadline)
-        check(disabled.armed.isEmpty, "disable cancels automatic tickets")
+        check(disabled.scheduledAutomatically.isEmpty, "disable cancels automatic tickets")
+        check(
+            !disabled.claim(request, current: current, now: asked.addingTimeInterval(3600)),
+            "global disable blocks dispatch")
+        disabled.setAutomatic(true, now: deadline)
+        check(
+            disabled.process(current, now: asked.addingTimeInterval(3600)).eligible.isEmpty,
+            "no stale work after re-enable")
         var takenOver = defaults
         let answered = Snapshot(sessions: [fresh(.running, "new", deadline)])
         check(
-            takenOver.process(answered, now: deadline).eligible.isEmpty && takenOver.armed.isEmpty,
+            takenOver.process(answered, now: deadline).eligible.isEmpty
+                && takenOver.scheduledAutomatically.isEmpty,
             "reply cancels scheduled delivery")
         let due = asked.addingTimeInterval(3600)
         try storage.save(defaults)
@@ -121,21 +159,22 @@ enum RelayTests {
         check(pending.process(current, now: due).eligible.count == 1, "restored automatic schedule")
         check(pending.claim(request, current: current, now: due), "one automatic decision")
         _ = pending.process(Snapshot(sessions: [fresh(.ready, "again", due)]), now: due)
-        check(pending.armed.isEmpty, "prevent repeated automatic replies")
+        check(pending.scheduledAutomatically.isEmpty, "prevent repeated automatic replies")
         _ = pending.process(Snapshot(sessions: [fresh(.format, "later", due, distinct: true)]), now: due)
-        check(pending.armed.count == 1, "new independent input unlocks another turn")
+        check(pending.scheduledAutomatically.count == 1, "new independent input unlocks another turn")
         for phase in [Phase.approval, .question, .failed, .stopped, .stalled, .running] {
             var v = RelayState()
             _ = v.process(Snapshot(), now: start)
             let snap = Snapshot(sessions: [fresh(phase, "blocked", asked)])
             _ = v.process(snap, now: asked)
-            check(v.process(snap, now: due).eligible.isEmpty && v.armed.isEmpty, "never automate \(phase)")
+            check(
+                v.process(snap, now: due).eligible.isEmpty && v.scheduledAutomatically.isEmpty,
+                "never automate \(phase)")
         }
-        var logItem = Decision(request, delivery: Delivery(request)!, automatic: true, deadline: due, now: due)
+        var logItem = Decision(request, delivery: Delivery(request)!, deadline: due, now: due)
         let log = storage.journal
-        var userState = RelayState()
-        userState.arm(running, now: start)
-        userState.cancel(running)
+        var userState = schedule()
+        userState.skip(ready)
         userState.dismiss(ready)
         _ = userState.process(Snapshot(sessions: [fixture(.approval)]), now: deadline)
         let emptyHistory = try log.recent()
@@ -158,7 +197,7 @@ enum RelayTests {
             "single row per delegated action")
         for _ in 0..<62 {
             try log.append(
-                Decision(request, delivery: Delivery(request)!, automatic: true, deadline: due, now: due))
+                Decision(request, delivery: Delivery(request)!, deadline: due, now: due))
         }
         let lines = try String(contentsOf: log.file, encoding: .utf8).split(separator: "\n")
         check(lines.count == 64, "journal survives activity ring limit")
@@ -306,12 +345,11 @@ enum RelayTests {
             """)
         check(
             codexKeys() == [independent, shadow], "attached conversation with an independent final turn survives")
-        var stopped = RelayState()
+        var stopped = schedule()
         let interrupted = fixture(.stopped)
-        stopped.arm(running, now: start)
         let ignored = stopped.process(Snapshot(sessions: [interrupted]), now: deadline)
         check(
-            ignored.alerts.isEmpty && stopped.armed.isEmpty && stopped.deadlines.isEmpty,
+            ignored.alerts.isEmpty && stopped.scheduledAutomatically.isEmpty && stopped.deadlines.isEmpty,
             "no alerts or timers for user stop")
         func latest() -> Session {
             reader.scan(at: start.addingTimeInterval(300)).sessions.first { $0.key == uuid }!
@@ -436,11 +474,11 @@ enum RelayTests {
         check(
             migratedUpdate.eligible.isEmpty && upgrade.deadlines[migratedReady.event] == deadline,
             "migration never re-arms a cancelled old action")
-        var manual = RelayState()
-        manual.arm(migratedReady, now: start)
-        _ = manual.process(Snapshot(sessions: [migratedReady]), now: start)
+        var exactPrompt = RelayState()
+        _ = exactPrompt.process(Snapshot(), now: start.addingTimeInterval(-1))
+        _ = exactPrompt.process(Snapshot(sessions: [migratedReady]), now: start)
         check(
-            !manual.claim(migratedReady, current: snapshot, now: deadline),
+            !exactPrompt.claim(migratedReady, current: snapshot, now: deadline),
             "the exact prompt must still match before sending")
         func dshStatus(_ pending: Any, _ active: [Any]) throws -> Session? {
             let rows: [String: Any] = [
@@ -467,18 +505,19 @@ enum RelayTests {
         if CommandLine.arguments.contains("--timer") {
             var timerState = RelayState()
             let now = Date()
-            // The initial observation should precede manual arming, just like the UI.
             timerState.minutes = 1
-            _ = timerState.process(snapshot, now: now)
-            timerState.arm(ready, now: now)
+            let timerRequest = fresh(.ready, "timer", now)
+            let timerSnapshot = Snapshot(sessions: [timerRequest])
+            _ = timerState.process(Snapshot(), now: now.addingTimeInterval(-1))
+            _ = timerState.process(timerSnapshot, now: now)
             try storage.save(timerState)
             timerState = try storage.read()
             var dispatches = 0
             repeat {
                 let time = Date()
-                for job in timerState.process(snapshot, now: time).eligible {
+                for job in timerState.process(timerSnapshot, now: time).eligible {
                     check(time.timeIntervalSince(now) >= 60, "no early delivery")
-                    if timerState.claim(job, current: snapshot, now: time) { dispatches += 1 }
+                    if timerState.claim(job, current: timerSnapshot, now: time) { dispatches += 1 }
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             } while Date().timeIntervalSince(now) < 61

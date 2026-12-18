@@ -42,7 +42,6 @@ enum Phase: String, Codable {
     case done = "已完成"
     var needsAttention: Bool { self != .running && self != .done && self != .stopped }
     var actionable: Bool { self == .ready || self == .format }
-    var canArm: Bool { actionable || self == .running }
     var reply: String? {
         switch self {
         case .ready: return "继续"
@@ -161,7 +160,6 @@ struct RelayState: Codable {
     var paused = false
     var notify = false
     // Keep only opaque identifiers, timestamps and action outcomes on disk.
-    var armed = Set<String>()
     var spent = Set<String>()
     var deadlines = [String: Date]()
     var seen = Set<String>()
@@ -177,32 +175,21 @@ struct RelayState: Codable {
     mutating func setAutomatic(_ enabled: Bool, now: Date) {
         automaticEnabled = enabled
         automaticFrom = now
-        if !enabled {
-            armed.subtract(scheduledAutomatically)
-            autoTickets = []
-        }
+        if !enabled { autoTickets = [] }
     }
 
-    mutating func arm(_ s: Session, now: Date) {
-        guard !paused, s.phase.canArm, !spent.contains(s.ticket) else { return }
-        armed.insert(s.ticket)
-        // Arming an old prompt must not fire it immediately.
-        if s.phase.actionable {
-            deadlines[s.event] = now.addingTimeInterval(TimeInterval(minutes * 60))
-            overdue.remove(s.event)
-        }
-    }
-    mutating func cancel(_ s: Session) {
-        autoTickets?.remove(s.ticket)
-        armed.remove(s.ticket)
+    mutating func skip(_ s: Session) {
+        guard autoTickets?.remove(s.ticket) != nil else { return }
+        // Keep the event in seen so the next scan cannot restart this countdown.
+        deadlines.removeValue(forKey: s.event)
+        overdue.remove(s.event)
     }
     mutating func dismiss(_ s: Session) {
-        cancel(s)
+        skip(s)
         hidden.insert(s.event)
     }
     mutating func pause() {
         paused = true
-        armed.removeAll()
         autoTickets = []
     }
 
@@ -216,9 +203,7 @@ struct RelayState: Codable {
         if automaticFrom == nil { automaticFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped }
         let events = Set(rows.map(\.event))
-        let tickets = Set(rows.map(\.ticket))
-        let priorEvents = seen
-        // Carry over v1.2.1 reservations/opt-outs without scheduling old prompts on upgrade.
+        // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
         for s in rows where s.event != s.legacyEvent {
             if hidden.remove(s.legacyEvent) != nil { hidden.insert(s.event) }
             if s.phase.actionable, seen.remove(s.legacyEvent) != nil {
@@ -226,16 +211,13 @@ struct RelayState: Codable {
                 deadlines[s.event] = deadlines[s.legacyEvent]
                 if overdue.remove(s.legacyEvent) != nil { overdue.insert(s.event) }
             }
-            // A reservation for a visible question must not migrate to another question in the turn.
-            if armed.contains(s.ticket), !seen.contains(s.event),
-                seen.contains(where: { $0.hasPrefix(s.ticket + "/") })
-            {
-                cancel(s)
-            }
         }
-        // Fail closed if an armed session vanishes or its current turn cannot be verified.
-        armed.formIntersection(tickets)
-        autoTickets?.formIntersection(armed)
+        // Keep only verified automatic countdowns. Legacy manual flags are never decoded.
+        let valid = rows.filter { s in
+            automatic && s.phase.actionable && seen.contains(s.event) && !hidden.contains(s.event)
+                && deadlines[s.event] != nil && !spent.contains(s.ticket) && snapshot.issues[s.client] == nil
+        }
+        autoTickets?.formIntersection(valid.map(\.ticket))
         let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
         func keep(_ key: String) -> Bool {
             events.contains(key) || unavailable.contains(where: key.hasPrefix)
@@ -245,24 +227,19 @@ struct RelayState: Codable {
         overdue = overdue.filter(keep)
         hidden = hidden.filter(keep)
         for s in rows {
-            let staleReservation =
-                s.evidence?.superseded == true
-                && priorEvents.contains(where: { $0.hasPrefix(s.ticket + "/") && $0 != s.event })
-            if !s.phase.canArm || staleReservation || snapshot.issues[s.client] != nil { cancel(s) }
             guard s.phase.needsAttention, !hidden.contains(s.event) else { continue }
             if seen.insert(s.event).inserted {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
                 if automatic, let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
-                    s.phase.actionable, !armed.contains(s.ticket), !spent.contains(s.ticket),
+                    s.phase.actionable, !spent.contains(s.ticket),
                     defaultUsed?.contains(s.id) != true || s.hasDistinctInput, snapshot.issues[s.client] == nil
                 {
-                    armed.insert(s.ticket)
                     autoTickets = scheduledAutomatically.union([s.ticket])
                 }
                 result.alerts.append(s)
             }
             guard let limit = deadlines[s.event], now >= limit else { continue }
-            if s.phase.actionable && armed.contains(s.ticket) && !spent.contains(s.ticket) {
+            if s.phase.actionable && scheduledAutomatically.contains(s.ticket) && !spent.contains(s.ticket) {
                 result.eligible.append(s)
             } else if !spent.contains(s.ticket) && overdue.insert(s.event).inserted
                 && !result.alerts.contains(where: { $0.id == s.id })
@@ -274,17 +251,16 @@ struct RelayState: Codable {
     }
     // This mutation must be durably saved BEFORE invoking the client. No automatic retries.
     mutating func claim(_ s: Session, current: Snapshot, now: Date) -> Bool {
-        guard !paused, armed.contains(s.ticket), !spent.contains(s.ticket),
+        guard automatic, !paused, scheduledAutomatically.contains(s.ticket), !spent.contains(s.ticket),
             !hidden.contains(s.event), current.issues[s.client] == nil,
             let limit = deadlines[s.event], now >= limit,
             s.phase.actionable, let live = current.sessions.first(where: { $0.id == s.id }),
             live.event == s.event, live.revision == s.revision, live.cwd == s.cwd,
             live.changed == s.changed, live.hasDistinctInput == s.hasDistinctInput
         else {
-            cancel(s)
+            autoTickets?.remove(s.ticket)
             return false
         }
-        armed.remove(s.ticket)
         autoTickets?.remove(s.ticket)
         // Never chain a second generated turn merely because the agent repeated its question.
         defaultUsed = (defaultUsed ?? []).union([s.id])
@@ -327,14 +303,14 @@ struct Decision: Codable, Identifiable {
     var result: String?
     var finishedAt: Date?
 
-    init(_ s: Session, delivery: Delivery, automatic: Bool, deadline: Date, now: Date) {
+    init(_ s: Session, delivery: Delivery, deadline: Date, now: Date) {
         id = UUID()
         client = s.client
         session = s.key
         turn = s.turn
         action = delivery.reply
         reason = s.phase.rawValue
-        trigger = automatic ? "默认到时" : "单次预约"
+        trigger = "默认到时"
         self.deadline = deadline
         at = now
     }

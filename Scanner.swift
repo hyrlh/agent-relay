@@ -124,7 +124,7 @@ struct Reader {
             case "failed": phase = .failed
             default: phase = .question
             }
-            if phase.canArm,
+            if phase.actionable || phase == .running,
                 !(try queue.rows("SELECT 1 FROM queued_items WHERE thread_id=? LIMIT 1", [s[0]])).isEmpty
             {
                 // Never send a second message when the user or a client has queued work.

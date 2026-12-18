@@ -23,7 +23,6 @@ struct Panel: View {
     @ObservedObject var monitor: Monitor
     let size: PanelSize
     @State private var tab = 0
-    @State private var pending: Session?
     @State private var filter = "活动与待办"
     @State private var page = 0
     @State private var expanded: String?
@@ -63,7 +62,7 @@ struct Panel: View {
                 } label: {
                     Image(systemName: monitor.state.paused ? "play.fill" : "pause.fill")
                 }
-                .help("暂停会取消所有尚未发送的预约")
+                .help("暂停会取消待发送的自动回复")
                 Button {
                     tab = tab == 2 ? 0 : 2
                 } label: {
@@ -94,30 +93,12 @@ struct Panel: View {
                 Image(systemName: "clock")
                 Text("默认 \(monitor.state.minutes) 分钟")
                 Spacer()
-                Text(monitor.state.automatic ? "自动处理已开" : "仅手动预约")
-                Text("预约 \(monitor.state.armed.count)")
+                Text(monitor.state.automatic ? "自动处理已开" : "仅提醒")
                 Button("退出") { NSApp.terminate(nil) }.buttonStyle(.link).padding(.leading, 8)
             }.font(.caption).foregroundStyle(.secondary)
         }
         .padding(16).frame(width: size.dimensions.width, height: size.dimensions.height)
         .background(Color(nsColor: .windowBackgroundColor))
-        .alert(
-            "预约本轮一次处理？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
-            presenting: pending
-        ) { s in
-            Button("取消", role: .cancel) {}
-            Button("预约一次") {
-                if let live = monitor.visible.first(where: { $0.event == s.event && $0.phase.canArm }) {
-                    monitor.state.arm(live, now: Date())
-                    monitor.save()
-                }
-            }
-        } message: { s in
-            let method = s.client == .codex ? "Codex 原会话入队" : "DSH 只读调用"
-            Text(
-                "\(method) · \(s.key.suffix(6))\n完整匹配简单续跑或格式偏好后，等待 \(monitor.state.minutes) 分钟再发送「继续」或「Markdown」。新回复或审批会取消预约，可能消耗模型额度。"
-            )
-        }
     }
 
     private var sessions: some View {
@@ -133,7 +114,7 @@ struct Panel: View {
                 }
                 Spacer()
                 Picker("", selection: $filter) {
-                    ForEach(["活动与待办", "待处理", "进行中", "已预约", "全部会话"], id: \.self) { Text($0) }
+                    ForEach(["活动与待办", "待处理", "进行中", "全部会话"], id: \.self) { Text($0) }
                 }.labelsHidden().fixedSize().controlSize(.small).onChange(of: filter) { _, _ in
                     page = 0
                     expanded = nil
@@ -151,7 +132,6 @@ struct Panel: View {
                     switch filter {
                     case "待处理": return s.phase.needsAttention
                     case "进行中": return s.phase == .running
-                    case "已预约": return monitor.state.armed.contains(s.ticket)
                     default: return true
                     }
                 }
@@ -243,9 +223,8 @@ struct Panel: View {
 
     private func explanation(_ s: Session) -> String {
         if monitor.state.spent.contains(s.ticket) { return "本轮已尝试发送，请查看记录" }
-        if monitor.state.armed.contains(s.ticket) {
-            if let reply = s.phase.reply { return "到时发送「\(reply)」" }
-            return "已预约，等待本轮结束"
+        if monitor.state.scheduledAutomatically.contains(s.ticket), let reply = s.phase.reply {
+            return "到时发送「\(reply)」"
         }
         switch s.phase {
         case .done: return "已结束"
@@ -257,12 +236,12 @@ struct Panel: View {
         case .question: return "需在原会话回答"
         case .failed, .stalled: return "请检查原会话状态"
         case .running: return "正在监控本轮进展"
-        default: return "仅提醒，可预约一次"
+        case .ready, .format: return monitor.state.deadlines[s.event] == nil ? "本次已跳过" : "仅提醒"
         }
     }
 
     private func card(_ s: Session) -> some View {
-        let armed = monitor.state.armed.contains(s.ticket)
+        let scheduled = monitor.state.scheduledAutomatically.contains(s.ticket)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(s.client.rawValue).font(.system(size: 11, weight: .semibold))
@@ -272,7 +251,7 @@ struct Panel: View {
                 if !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(shortTime(d.timeIntervalSince(context.date)))
-                            .font(.caption).monospacedDigit().foregroundStyle(armed ? accent : .secondary)
+                            .font(.caption).monospacedDigit().foregroundStyle(scheduled ? accent : .secondary)
                     }
                 }
                 Text(s.phase.rawValue).foregroundStyle(s.phase.tint).font(.caption.weight(.semibold))
@@ -289,18 +268,14 @@ struct Panel: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(s.title)
             HStack(spacing: 8) {
-                Text(explanation(s)).foregroundStyle(armed ? accent : .secondary)
+                Text(explanation(s)).foregroundStyle(scheduled ? accent : .secondary)
                 Spacer()
                 Button("详情") { expanded = s.event }.buttonStyle(.link)
-                if armed {
-                    Button("取消预约") {
-                        monitor.state.cancel(s)
+                if scheduled {
+                    Button("跳过本次") {
+                        monitor.state.skip(s)
                         monitor.save()
                     }
-                } else if s.phase.canArm && !monitor.state.hidden.contains(s.event)
-                    && !monitor.state.spent.contains(s.ticket)
-                {
-                    Button("预约一次") { pending = s }.disabled(monitor.state.paused)
                 }
                 Button(s.client == .codex ? (s.phase == .pendingApproval ? "前往确认" : "打开会话") : "打开 DSH") {
                     monitor.open(s)
@@ -327,7 +302,7 @@ struct Panel: View {
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12).stroke(
-                    armed ? accent : Color.secondary.opacity(0.15), lineWidth: 1))
+                    scheduled ? accent : Color.secondary.opacity(0.15), lineWidth: 1))
     }
     @ViewBuilder private var history: some View {
         HStack {
@@ -364,7 +339,7 @@ struct Panel: View {
     private var settings: some View {
         VStack(alignment: .leading, spacing: 14) {
             Toggle(
-                "新出现的提问到时自动处理",
+                "超时自动处理",
                 isOn: Binding(
                     get: { monitor.state.automatic },
                     set: {
@@ -390,7 +365,7 @@ struct Panel: View {
             Divider()
             Text("如何使用").font(.headline)
             Text("仅处理启用后新出现的独立续跑提问和 Markdown / JSON 格式偏好，到时直接发送「继续」或「Markdown」。每轮至多一次，不连续自问自答。可能消耗模型额度。")
-            Text("中断的会话会自动忽略。审批、业务选项和错误只提醒。暂停会取消预约。退出或睡眠期间不执行，恢复后重新核对。记录只显示代发操作及结果。")
+            Text("中断的会话会自动忽略。审批、业务选项和错误只提醒。暂停会取消待发送的自动回复。退出或睡眠期间不执行，恢复后重新核对。记录只显示代发操作及结果。")
                 .foregroundStyle(.secondary)
             Button("显示已忽略的状态") {
                 monitor.state.hidden.removeAll()

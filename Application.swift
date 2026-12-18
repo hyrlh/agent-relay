@@ -105,8 +105,8 @@ final class Application: NSObject, NSApplicationDelegate {
             reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1, laterTools: 2)
         monitor.snapshot = snap
         monitor.lastScan = date
+        monitor.state.automaticFrom = date.addingTimeInterval(-3600)
         _ = monitor.state.process(snap, now: date)
-        monitor.state.arm(snap.sessions[0], now: date.addingTimeInterval(-1782))
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
         let detail = CommandLine.arguments.contains("--details") ? snap.sessions[2].event : nil
         let view = NSHostingView(rootView: Panel(monitor: monitor, size: size, detail: detail))

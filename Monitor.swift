@@ -25,7 +25,7 @@ final class Monitor: ObservableObject {
         snapshot.sessions.filter { $0.phase != .done && $0.phase != .stopped && !state.hidden.contains($0.event) }
             .sorted { a, b in
                 let p = { (s: Session) in
-                    self.state.armed.contains(s.ticket) ? 0 : (s.phase.needsAttention ? 1 : 2)
+                    self.state.scheduledAutomatically.contains(s.ticket) ? 0 : (s.phase.needsAttention ? 1 : 2)
                 }
                 return p(a) == p(b) ? a.changed > b.changed : p(a) < p(b)
             }
@@ -93,7 +93,6 @@ final class Monitor: ObservableObject {
             }
             for session in changes.eligible {
                 let fresh = await Task.detached(priority: .utility) { Reader().scan() }.value
-                let automated = state.scheduledAutomatically.contains(session.ticket)
                 guard let command = Delivery(session),
                     let deadline = state.deadlines[session.event],
                     state.claim(session, current: fresh, now: Date())
@@ -103,7 +102,7 @@ final class Monitor: ObservableObject {
                 }
                 guard save() else { return }
                 var decision = Decision(
-                    session, delivery: command, automatic: automated, deadline: deadline, now: Date())
+                    session, delivery: command, deadline: deadline, now: Date())
                 guard logDecision(decision) else { return }
                 // Dispatch independently. A busy DSH profile must not block monitoring of other sessions.
                 Task {
