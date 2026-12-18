@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -30,7 +31,10 @@ enum Phase: String, Codable {
     case running = "进行中"
     case ready = "等待继续"
     case format = "格式选择"
+    case pendingApproval = "等待审批"
     case approval = "疑似需授权"
+    case choice = "等待选择"
+    case followUp = "待确认继续"
     case question = "待答复"
     case stalled = "长时间无更新"
     case failed = "运行出错"
@@ -48,6 +52,21 @@ enum Phase: String, Codable {
     }
 }
 
+// Keep diagnostic metadata in memory only. Persistent keys never include the message or answer.
+struct Evidence {
+    var reason: String
+    var askedAt: Date?
+    var inputAt: Date?
+    var questionCount = 0
+    var laterTools = 0
+    var superseded = false
+    var requestKey: String?
+
+    mutating func identify(_ identity: String) {
+        requestKey = SHA256.hash(data: Data(identity.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct Session: Identifiable {
     let client: Client
     let key: String
@@ -58,9 +77,18 @@ struct Session: Identifiable {
     let cwd: String
     let revision: String
     var hasDistinctInput = false
+    var evidence: Evidence?
     var id: String { client.rawValue + "/" + key }
     var ticket: String { id + "/" + turn }
-    var event: String { ticket + "/" + phase.rawValue }
+    var legacyEvent: String { ticket + "/" + phase.rawValue }
+    var event: String {
+        guard let key = evidence?.requestKey, evidence?.superseded != true else { return legacyEvent }
+        return legacyEvent + "/" + key
+    }
+    var timerOrigin: Date {
+        guard let evidence, !evidence.superseded else { return changed }
+        return evidence.askedAt ?? changed
+    }
 }
 
 // No model response, title or question becomes an instruction to the CLI.
@@ -69,6 +97,20 @@ enum Signal {
         guard let text else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !value.isEmpty && value != "继续" && value != "markdown"
+    }
+
+    // Match an actual request for consent, not descriptions of a permission, release or past commit.
+    static func consentPhrase(_ text: String) -> String? {
+        let value = text.lowercased()
+        let phrases = [
+            "是否同意", "是否批准", "是否允许我", "是否允许执行", "是否授权", "请你授权", "请授权",
+            "请批准", "请审批", "需要你授权", "需要您授权", "请允许我", "能否允许我", "能否授权",
+            "请确认是否允许", "请确认是否执行", "请确认是否删除", "请确认是否推送", "请确认是否发布",
+            "确认后会发布", "确认后将发布", "需要你的授权", "需要你的批准", "等待你的批准", "等待你授权",
+            "please approve", "please authorize", "do you approve", "do you authorize",
+            "waiting for approval", "requesting permission to", "may i proceed with",
+        ]
+        return phrases.first(where: value.contains)
     }
 
     static func classify(_ text: String, hasQuestion: Bool = false) -> Phase {
@@ -80,14 +122,7 @@ enum Signal {
                 "请确认", "请回复", "请授权", "确认后", "同意后", "需要你", "需要您", "等你", "等待你的",
                 "回复「继续", "请点击", "please confirm", "waiting for approval", "waiting for your",
             ].contains { end.contains($0) }
-        if asks
-            && [
-                "授权", "审批", "批准", "同意", "权限", "允许", "提交", "注册", "启用", "发布", "删除", "付款",
-                "推送", "写入", "permission", "approve", "allow", "deploy", "authorize",
-            ].contains(where: end.contains)
-        {
-            return .approval
-        }
+        if consentPhrase(end) != nil { return .approval }
         if hasQuestion { return .question }
         // Only optional presentation preferences, never structured input or arbitrary option labels.
         let formats = [
@@ -104,6 +139,9 @@ enum Signal {
             "continue", "shall i continue", "should i continue", "would you like me to continue",
         ]
         if plain.contains(prompt) && (asks || prompt == "回复「继续」即可") { return .ready }
+        if asks && ["是否继续", "要我继续吗", "要不要继续", "should i continue"].contains(where: end.contains) {
+            return .followUp
+        }
         return asks ? .question : .done
     }
 
@@ -179,21 +217,42 @@ struct RelayState: Codable {
         let rows = snapshot.sessions.filter { $0.phase != .stopped }
         let events = Set(rows.map(\.event))
         let tickets = Set(rows.map(\.ticket))
+        let priorEvents = seen
+        // Carry over v1.2.1 reservations/opt-outs without scheduling old prompts on upgrade.
+        for s in rows where s.event != s.legacyEvent {
+            if hidden.remove(s.legacyEvent) != nil { hidden.insert(s.event) }
+            if s.phase.actionable, seen.remove(s.legacyEvent) != nil {
+                seen.insert(s.event)
+                deadlines[s.event] = deadlines[s.legacyEvent]
+                if overdue.remove(s.legacyEvent) != nil { overdue.insert(s.event) }
+            }
+            // A reservation for a visible question must not migrate to another question in the turn.
+            if armed.contains(s.ticket), !seen.contains(s.event),
+                seen.contains(where: { $0.hasPrefix(s.ticket + "/") })
+            {
+                cancel(s)
+            }
+        }
         // Fail closed if an armed session vanishes or its current turn cannot be verified.
         armed.formIntersection(tickets)
         autoTickets?.formIntersection(armed)
-        if snapshot.issues.isEmpty {
-            deadlines = deadlines.filter { events.contains($0.key) }
-            seen.formIntersection(events)
-            overdue.formIntersection(events)
-            hidden.formIntersection(events)
+        let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
+        func keep(_ key: String) -> Bool {
+            events.contains(key) || unavailable.contains(where: key.hasPrefix)
         }
+        deadlines = deadlines.filter { keep($0.key) }
+        seen = seen.filter(keep)
+        overdue = overdue.filter(keep)
+        hidden = hidden.filter(keep)
         for s in rows {
-            if !s.phase.canArm || snapshot.issues[s.client] != nil { cancel(s) }
+            let staleReservation =
+                s.evidence?.superseded == true
+                && priorEvents.contains(where: { $0.hasPrefix(s.ticket + "/") && $0 != s.event })
+            if !s.phase.canArm || staleReservation || snapshot.issues[s.client] != nil { cancel(s) }
             guard s.phase.needsAttention, !hidden.contains(s.event) else { continue }
             if seen.insert(s.event).inserted {
-                deadlines[s.event] = min(now, s.changed).addingTimeInterval(TimeInterval(minutes * 60))
-                if automatic, let since = automaticFrom, s.changed > since, s.changed <= now,
+                deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
+                if automatic, let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
                     s.phase.actionable, !armed.contains(s.ticket), !spent.contains(s.ticket),
                     defaultUsed?.contains(s.id) != true || s.hasDistinctInput, snapshot.issues[s.client] == nil
                 {

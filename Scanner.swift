@@ -107,24 +107,19 @@ struct Reader {
             let stamp = Date(timeIntervalSince1970: Double(t[3]) ?? activity)
             guard stamp >= since else { continue }
             var phase: Phase
+            var evidence: Evidence?
             switch t[1] {
             case "completed", "inProgress":
                 phase = t[1] == "completed" ? .done : .running
                 if phase == .running && now.timeIntervalSince(stamp) >= 600 && last?[1] != "sleep" {
                     phase = .stalled
                 }
-                if !t[4].isEmpty,
-                    let row = try hist.rows(
-                        """
-                        SELECT json_extract(item_json,'$.text'), json_array_length(item_json,'$.questions')
-                        FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=? AND item_type='agentMessage'
-                        """, args + [t[4]]
-                    ).first
+                if let status = try codexPrompt(
+                    hist, args: args, finalID: t[4],
+                    completed: t[1] == "completed" && !t[3].isEmpty, fallback: phase, now: now)
                 {
-                    let signal = Signal.classify(row[0], hasQuestion: (Int(row[1]) ?? 0) > 0)
-                    if signal != .done {
-                        phase = signal.actionable && (t[1] != "completed" || t[3].isEmpty) ? .question : signal
-                    }
+                    phase = status.0
+                    evidence = status.1
                 }
             case "failed": phase = .failed
             default: phase = .question
@@ -150,9 +145,141 @@ struct Reader {
                 Session(
                     client: .codex, key: s[0], turn: t[0],
                     title: displayName(s[2], cwd: s[1]), phase: phase, changed: stamp, cwd: s[1],
-                    revision: t[4] + "/" + (last?[4] ?? "") + "/" + t[3], hasDistinctInput: distinctInput))
+                    revision: t[4] + "/" + (last?[4] ?? "") + "/" + t[3], hasDistinctInput: distinctInput,
+                    evidence: evidence))
         }
         return result
+    }
+
+    // A turn may contain several questions and follow-up user messages. The turn's
+    // final_agent_item_id can still point at an older question while work continues.
+    private func codexPrompt(
+        _ hist: DB, args: [String], finalID: String, completed: Bool,
+        fallback: Phase, now: Date
+    ) throws -> (Phase, Evidence)? {
+        if !completed,
+            let pending = try hist.rows(
+                """
+                SELECT item_id,created_at_ms FROM thread_items
+                WHERE thread_id=? AND turn_id=? AND completed_at_ms IS NULL
+                AND item_type IN ('commandExecution','fileChange','mcpToolCall')
+                AND json_extract(item_json,'$.status') IN ('waitingOnApproval','waitingForApproval','pendingApproval')
+                ORDER BY rollout_ordinal DESC LIMIT 1
+                """, args
+            ).first
+        {
+            var info = Evidence(reason: "工具明确报告正在等待审批。", askedAt: timestamp(pending[1], now: now))
+            info.identify(pending[0])
+            return (.pendingApproval, info)
+        }
+        guard
+            let row = try hist.rows(
+                """
+                SELECT item_id,rollout_ordinal,created_at_ms,completed_at_ms,
+                       json_extract(item_json,'$.text'),json_extract(item_json,'$.questions')
+                FROM thread_items WHERE thread_id=? AND turn_id=? AND item_type='agentMessage'
+                AND (item_id=? OR json_extract(item_json,'$.phase')='final_answer'
+                     OR json_array_length(item_json,'$.questions')>0)
+                ORDER BY rollout_ordinal DESC LIMIT 1
+                """, args + [finalID]
+            ).first
+        else { return nil }
+        let all = (try? JSONSerialization.jsonObject(with: Data(row[5].utf8))) as? [Any] ?? []
+        let questions = all.filter { !settled($0) }
+        guard all.isEmpty || !questions.isEmpty else {
+            return (fallback, Evidence(reason: "结构化问题已结束或撤销。", superseded: true))
+        }
+        let titles = questions.compactMap { ($0 as? Object)?["title"] as? String }
+        let hasOptions = questions.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
+        let phrase =
+            questions.isEmpty
+            ? Signal.consentPhrase(String(row[4].suffix(400)))
+            : titles.compactMap(Signal.consentPhrase).first
+        var phase: Phase
+        var reason: String
+        if let phrase {
+            phase = .approval
+            reason = (questions.isEmpty ? "正文" : "问题标题") + "含请求用语「\(phrase)」，尚未核实系统审批。"
+        } else if !questions.isEmpty {
+            phase = hasOptions ? .choice : .question
+            reason = hasOptions ? "结构化问题带有可选项。" : "结构化问题需要填写答案。"
+        } else {
+            phase = Signal.classify(row[4])
+            guard phase != .done else { return nil }
+            if phase.actionable && (!completed || row[0] != finalID) { phase = .question }
+            switch phase {
+            case .ready, .format: reason = "末轮已结束，整条消息匹配预设短问句。"
+            case .followUp: reason = "提问附带上下文，需核对后再继续。"
+            default: reason = "检测到提问，未匹配可自动回复的独立短句。"
+            }
+        }
+        guard
+            let later = try hist.rows(
+                """
+                SELECT MAX(CASE WHEN item_type='userMessage' THEN rollout_ordinal END),
+                       MAX(CASE WHEN item_type='userMessage' THEN created_at_ms END),
+                       SUM(CASE WHEN item_type IN ('commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch') THEN 1 ELSE 0 END)
+                FROM thread_items WHERE thread_id=? AND turn_id=? AND rollout_ordinal>?
+                """, args + [row[1]]
+            ).first
+        else { return nil }
+        let superseded = !later[0].isEmpty
+        if superseded {
+            phase = fallback
+            reason = "提问后已有用户输入，旧问题不再计时。"
+        }
+        var info = Evidence(
+            reason: reason, askedAt: timestamp(row[3], now: now) ?? timestamp(row[2], now: now),
+            inputAt: timestamp(later[1], now: now), questionCount: questions.count,
+            laterTools: Int(later[2]) ?? 0, superseded: superseded)
+        info.identify(row[0] + "/" + row[1] + "/" + row[5])
+        return (phase, info)
+    }
+
+    private func timestamp(_ value: String, now: Date) -> Date? {
+        guard let ms = Double(value), ms > 0, ms.isFinite else { return nil }
+        let d = Date(timeIntervalSince1970: ms / 1000)
+        return d <= now ? d : nil
+    }
+
+    private func settled(_ raw: Any) -> Bool {
+        guard let obj = raw as? Object else { return false }
+        let state = (obj["status"] as? String ?? "").lowercased()
+        return [
+            "resolved", "answered", "cancelled", "canceled", "dismissed", "completed", "approved", "denied",
+            "expired",
+        ].contains(state)
+            || (obj["resolved"] as? Bool) == true || (obj["answered"] as? Bool) == true
+    }
+
+    private func pendingValue(_ raw: Any) -> Bool {
+        if settled(raw) || raw is NSNull { return false }
+        if let flag = raw as? Bool { return flag }
+        if let items = raw as? [Any] { return items.contains(where: pendingValue) }
+        if let obj = raw as? Object { return !obj.isEmpty && (obj["pending"] as? Bool) != false }
+        if let text = raw as? String {
+            return !["", "none", "false", "null", "resolved", "cancelled"].contains(text.lowercased())
+        }
+        return false
+    }
+
+    private func dshEvidence(_ requests: [Any], reason: String, now: Date) -> Evidence {
+        let objects = requests.compactMap { $0 as? Object }
+        let times = objects.compactMap { item -> Date? in
+            guard let ms = (item["createdAtMs"] ?? item["startedAtMs"] ?? item["createdAt"]) as? NSNumber,
+                ms.doubleValue >= 1_000_000_000_000
+            else { return nil }
+            return timestamp(ms.stringValue, now: now)
+        }
+        var info = Evidence(reason: reason, askedAt: times.min(), questionCount: requests.count)
+        let identifiers = requests.map { item -> Any in
+            guard let o = item as? Object else { return item }
+            return o["id"] ?? o["requestId"] ?? o["questionId"] ?? o["title"] ?? item
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: identifiers, options: .sortedKeys) {
+            info.identify(String(decoding: data, as: UTF8.self))
+        }
+        return info
     }
 
     private func readDSH(since: Date, now: Date) throws -> [Session] {
@@ -197,15 +324,26 @@ struct Reader {
         {
             return nil
         }
-        let questions = (val("userQuestions")["questions"] as? Object)?["active"] as? [Any]
+        let questionState = val("userQuestions")["questions"] as? Object
+        let questions = questionState?["active"] as? [Any]
         let response = last["response"] as? String ?? ""
         let phase: Phase
-        if !Set(approval.keys).isDisjoint(with: ["pending", "pendingRequest", "pendingApproval", "request"]) {
-            phase = .approval
-        } else if let questions, !questions.isEmpty {
-            phase = .question
+        var evidence: Evidence?
+        let active = (questions ?? []).filter(pendingValue)
+        if let key = ["pendingRequest", "pendingApproval", "request", "pending"].first(where: {
+            approval[$0].map(pendingValue) == true
+        }), let pending = approval[key] {
+            phase = .pendingApproval
+            evidence = dshEvidence(pending as? [Any] ?? [pending], reason: "DSH 审批状态中存在未处理请求。", now: now)
+        } else if !active.isEmpty {
+            let hasOptions = active.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
+            phase = hasOptions ? .choice : .question
+            evidence = dshEvidence(active, reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。", now: now)
         } else if (approval["turnOpen"] as? Bool) == true || bound["openTurnStartSeq"] is Int {
             phase = now.timeIntervalSince(date) >= 600 ? .stalled : .running
+        } else if questions?.isEmpty == false {
+            phase = .done
+            evidence = Evidence(reason: "问题已结束或撤销。", superseded: true)
         } else {
             let signal = Signal.classify(response)
             let inbox = val("inbox")
@@ -221,12 +359,20 @@ struct Reader {
                 && (val("actionCards")["pendingStatus"] as? Object)?.isEmpty == true
                 && (val("goal")["current"] is NSNull)
             phase = signal.actionable && !certain ? .question : signal
+            if phase.needsAttention {
+                let reason =
+                    Signal.consentPhrase(String(response.suffix(400))).map {
+                        "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
+                    } ?? "根据 DSH 最近一轮的回复摘要判断。"
+                evidence = Evidence(reason: reason)
+                evidence?.identify(response)
+            }
         }
         let name = (rows["title"] as? Object)?["val"] as? String ?? ""
         return Session(
             client: .dsh, key: id, turn: String(seq), title: displayName(name, cwd: cwd),
             phase: phase, changed: date, cwd: cwd, revision: String(date.timeIntervalSince1970),
-            hasDistinctInput: Signal.distinctInput(last["prompt"] as? String))
+            hasDistinctInput: Signal.distinctInput(last["prompt"] as? String), evidence: evidence)
     }
 
     private func displayName(_ title: String, cwd: String) -> String {

@@ -313,6 +313,156 @@ enum RelayTests {
         check(
             ignored.alerts.isEmpty && stopped.armed.isEmpty && stopped.deadlines.isEmpty,
             "no alerts or timers for user stop")
+        func latest() -> Session {
+            reader.scan(at: start.addingTimeInterval(300)).sessions.first { $0.key == uuid }!
+        }
+        let historyFile = "thread_history_1.sqlite"
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_turns VALUES('\(uuid)','qa','inProgress',1799999999,NULL,'ask1',10);
+            INSERT INTO thread_items VALUES('\(uuid)','qa','ask1','agentMessage',
+              '{"phase":"final_answer","text":"请确认是否同意本次豁免？","questions":[{"title":"是否同意本次豁免？","options":["是","否"]}]}',
+              11,1800000000000,1800000000000,11);
+            INSERT INTO thread_items VALUES('\(uuid)','qa','tool','commandExecution',
+              '{"status":"completed"}',12,1800000060000,1800000060000,12);
+            """)
+        let pendingQuestion = latest()
+        check(
+            pendingQuestion.phase == .approval, "direct consent question remains visible during independent work")
+        check(
+            pendingQuestion.evidence?.laterTools == 1 && pendingQuestion.evidence?.askedAt == start,
+            "record question time separately from background work")
+        var timeline = RelayState()
+        _ = timeline.process(Snapshot(sessions: [pendingQuestion]), now: start.addingTimeInterval(70))
+        check(timeline.deadlines[pendingQuestion.event] == deadline, "background activity must not move deadline")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','reply','userMessage','{"content":[{"text":"已处理"}]}',
+              13,1800000090000,1800000090000,13);
+            INSERT INTO thread_items VALUES('\(uuid)','qa','next','commandExecution',
+              '{"status":"completed"}',14,1800000120000,1800000120000,14);
+            """)
+        check(latest().phase == .running, "a stale prompt cannot override later user input and resumed work")
+        let resumed = latest()
+        check(
+            resumed.evidence?.inputAt == start.addingTimeInterval(90) && resumed.evidence?.laterTools == 2,
+            "keep evidence that the user has written back")
+        _ = timeline.process(Snapshot(sessions: [resumed]), now: start.addingTimeInterval(120))
+        check(timeline.deadlines.isEmpty && timeline.seen.isEmpty, "clear obsolete timers")
+        check(
+            Signal.classify("采用哪种方式？\n- 提供已获授权的资源", hasQuestion: true) != .approval,
+            "resource description is not an authorization request")
+        check(Signal.classify("请选择使用哪种已经授权的账号？") == .question, "prior consent is context")
+        check(Signal.classify("是否需要我总结本次提交？") == .question, "a commit mention is not consent")
+        check(Signal.classify("我已经完成提交，是否继续分析？") == .followUp, "contextual continuation needs review")
+        check(Signal.classify("当前没有权限问题，是否继续？") == .followUp, "absence of permissions problem")
+        check(Signal.classify("是否允许我删除这些文件？") == .approval, "approval intent")
+        check(Signal.classify("请选择需要分析的发布版本？") == .question, "version question")
+        check(
+            Delivery(fixture(.choice)) == nil && Delivery(fixture(.pendingApproval)) == nil
+                && Delivery(fixture(.followUp)) == nil,
+            "additional display phases never trigger a delivery")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','ask2','agentMessage',
+              '{"phase":"final_answer","text":"发送方式？ 请授权。","questions":[{"title":"需要哪种发送方式？","options":["本机","已授权的中继"]}]}',
+              15,1800000150000,1800000150000,15);
+            """)
+        let choice = latest()
+        check(
+            choice.phase == .choice && choice.evidence?.questionCount == 1,
+            "structured title outranks options and body")
+        _ = timeline.process(Snapshot(sessions: [choice]), now: start.addingTimeInterval(160))
+        timeline.dismiss(choice)
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','ask3','agentMessage',
+              '{"phase":"final_answer","text":"请选择","questions":[{"title":"新的偏好？","options":["A","B"]}]}',
+              16,1800000180000,1800000180000,16);
+            """)
+        let secondChoice = latest()
+        check(
+            secondChoice.phase == .choice && choice.event != secondChoice.event,
+            "same-turn questions have separate identities")
+        let update = timeline.process(Snapshot(sessions: [secondChoice]), now: start.addingTimeInterval(185))
+        check(
+            update.alerts.count == 1 && timeline.deadlines[secondChoice.event] == deadline.addingTimeInterval(180),
+            "new question is not hidden and gets its own deadline")
+        check(
+            timeline.deadlines[choice.event] == nil && !secondChoice.event.contains("新的偏好"),
+            "only opaque active event persisted")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','action','commandExecution',
+              '{"status":"waitingForApproval"}',17,1800000190000,NULL,17);
+            """)
+        check(latest().phase == .pendingApproval, "direct tool request overrides heuristic")
+        sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
+        check(
+            reader.scan(at: start.addingTimeInterval(300)).sessions.contains {
+                $0.key == uuid && $0.phase == .pendingApproval
+            }, "a queued message does not resolve a pending tool approval")
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        sql(historyFile, "UPDATE thread_items SET completed_at_ms=1800000195000 WHERE item_id='action';")
+        check(latest().phase == .choice, "a completed request does not block")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','ask4','agentMessage',
+              '{"phase":"final_answer","text":"请授权","questions":[{"title":"是否批准？","status":"cancelled"}]}',
+              18,1800000210000,1800000210000,18);
+            """)
+        check(latest().phase == .running, "cancelled question does not reappear from message text")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','qa','final','agentMessage',
+              '{"phase":"final_answer","text":"已完成"}',19,1800000220000,1800000220000,19);
+            UPDATE thread_turns SET status='completed',completed_at=1800000220 WHERE turn_id='qa';
+            """)
+        check(latest().phase == .done, "newer final response replaces stale question pointer")
+        var upgrade = RelayState()
+        var migratedReady = ready
+        migratedReady.evidence = Evidence(reason: "test", askedAt: start, requestKey: "p2")
+        upgrade.seen.insert(ready.event)
+        upgrade.deadlines[ready.event] = deadline
+        upgrade.automaticFrom = start.addingTimeInterval(-10)
+        let migratedUpdate = upgrade.process(Snapshot(sessions: [migratedReady]), now: deadline)
+        check(
+            migratedUpdate.eligible.isEmpty && upgrade.deadlines[migratedReady.event] == deadline,
+            "migration never re-arms a cancelled old action")
+        var manual = RelayState()
+        manual.arm(migratedReady, now: start)
+        _ = manual.process(Snapshot(sessions: [migratedReady]), now: start)
+        check(
+            !manual.claim(migratedReady, current: snapshot, now: deadline),
+            "the exact prompt must still match before sending")
+        func dshStatus(_ pending: Any, _ active: [Any]) throws -> Session? {
+            let rows: [String: Any] = [
+                "approvalState": ["val": ["pending": pending, "turnOpen": true]],
+                "turnOutline": ["val": ["turns": [["seq": 1, "response": ""]]]],
+                "userQuestions": ["val": ["questions": ["active": active]]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: [
+                "record": ["identity": ["cwd": "/tmp"], "rows": rows]
+            ])
+            return try reader.parseDSH(id: id, data: data, date: start, now: start)
+        }
+        for disabled in [false, NSNull(), [String: Any](), [Any](), ["status": "resolved"]] as [Any] {
+            let status = try dshStatus(disabled, [])
+            check(status?.phase == .running, "empty DSH fields must not imply approval")
+        }
+        let waiting = try dshStatus(["id": "p1", "createdAtMs": 1_799_999_980_000], ["q"])
+        check(
+            waiting?.phase == .pendingApproval && waiting?.timerOrigin == start.addingTimeInterval(-20),
+            "prioritize native DSH request")
+        let selecting = try dshStatus(false, [["id": "a", "options": ["one", "two"]]])
+        check(selecting?.phase == .choice, "active DSH options")
         print("\(count) checks passed. Synthetic sessions only, no delivery.")
         if CommandLine.arguments.contains("--timer") {
             var timerState = RelayState()

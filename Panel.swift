@@ -7,8 +7,8 @@ extension Phase {
     fileprivate var tint: Color {
         switch self {
         case .running, .ready, .format: return accent
-        case .approval, .failed: return Color(red: 0.82, green: 0.31, blue: 0.18)
-        case .stalled, .question: return Color(red: 0.75, green: 0.45, blue: 0.05)
+        case .pendingApproval, .approval, .failed: return Color(red: 0.82, green: 0.31, blue: 0.18)
+        case .stalled, .question, .choice, .followUp: return Color(red: 0.75, green: 0.45, blue: 0.05)
         default: return .secondary
         }
     }
@@ -27,6 +27,12 @@ struct Panel: View {
     @State private var filter = "活动与待办"
     @State private var page = 0
     @State private var expanded: String?
+
+    init(monitor: Monitor, size: PanelSize, detail: String? = nil) {
+        self.monitor = monitor
+        self.size = size
+        _expanded = State(initialValue: detail)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -158,6 +164,33 @@ struct Panel: View {
                             Text(selected.client.rawValue + " · " + selected.key).textSelection(.enabled).font(
                                 .caption.monospaced())
                             Text(selected.phase.rawValue + " · " + explanation(selected))
+                            if let info = selected.evidence {
+                                Divider()
+                                Text("判断依据").font(.headline)
+                                Text(info.reason).fixedSize(horizontal: false, vertical: true)
+                                if let when = info.askedAt {
+                                    LabeledContent(
+                                        "提问时间", value: when.formatted(date: .abbreviated, time: .standard))
+                                } else if !info.superseded {
+                                    Text("缺少提问时间，使用会话时间估算。").foregroundStyle(.secondary)
+                                }
+                                if info.questionCount > 0 {
+                                    LabeledContent("结构化问题", value: "\(info.questionCount) 条")
+                                }
+                                if let when = info.inputAt {
+                                    LabeledContent(
+                                        "后续用户输入", value: when.formatted(date: .abbreviated, time: .standard))
+                                } else if selected.client == .codex && info.askedAt != nil && !info.superseded
+                                    && selected.phase != .pendingApproval
+                                {
+                                    LabeledContent("后续用户输入", value: "未检测到")
+                                }
+                                if selected.client == .codex && info.laterTools > 0 {
+                                    LabeledContent("提问后的工具调用", value: "\(info.laterTools) 次")
+                                }
+                            }
+                            LabeledContent(
+                                "最近活动", value: selected.changed.formatted(date: .abbreviated, time: .standard))
                             if let d = monitor.state.deadlines[selected.event] {
                                 Text("截止 " + d.formatted(date: .abbreviated, time: .standard)).foregroundStyle(
                                     .secondary)
@@ -217,7 +250,10 @@ struct Panel: View {
         switch s.phase {
         case .done: return "已结束"
         case .stopped: return "已停止"
-        case .approval: return "需本人在原会话核对授权"
+        case .pendingApproval: return "客户端报告审批待处理"
+        case .approval: return "提问疑似涉及授权，请核对"
+        case .choice: return "有选项待选择"
+        case .followUp: return "请核对上下文后决定是否继续"
         case .question: return "需在原会话回答"
         case .failed, .stalled: return "请检查原会话状态"
         case .running: return "正在监控本轮进展"
@@ -266,7 +302,7 @@ struct Panel: View {
                 {
                     Button("预约一次") { pending = s }.disabled(monitor.state.paused)
                 }
-                Button(s.client == .codex ? (s.phase == .approval ? "前往确认" : "打开会话") : "打开 DSH") {
+                Button(s.client == .codex ? (s.phase == .pendingApproval ? "前往确认" : "打开会话") : "打开 DSH") {
                     monitor.open(s)
                 }
                 Menu {

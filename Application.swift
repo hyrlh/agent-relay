@@ -90,8 +90,8 @@ final class Application: NSObject, NSApplicationDelegate {
         snap.counts = [.codex: 6, .dsh: 2]
         let examples: [(Client, Phase, String)] = [
             (.codex, .ready, "检查单元测试结果"),
-            (.dsh, .approval, "等待确认发布测试版本"),
-            (.codex, .question, "选择应用图标配色"),
+            (.dsh, .pendingApproval, "等待确认发布测试版本"),
+            (.codex, .choice, "选择应用图标配色"),
             (.codex, .running, "对比两次构建的测试结果"), (.dsh, .question, "配置参数待核对"),
             (.codex, .running, "多端测试"), (.codex, .running, "检查模拟样本"), (.codex, .running, "本地验证"),
         ]
@@ -101,12 +101,15 @@ final class Application: NSObject, NSApplicationDelegate {
                     client: e.0, key: "demo-00\(4801+n)", turn: "1", title: e.2, phase: e.1,
                     changed: date.addingTimeInterval(-482 - Double(n)), cwd: "", revision: ""))
         }
+        snap.sessions[2].evidence = Evidence(
+            reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1, laterTools: 2)
         monitor.snapshot = snap
         monitor.lastScan = date
         _ = monitor.state.process(snap, now: date)
         monitor.state.arm(snap.sessions[0], now: date.addingTimeInterval(-1782))
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
-        let view = NSHostingView(rootView: Panel(monitor: monitor, size: size))
+        let detail = CommandLine.arguments.contains("--details") ? snap.sessions[2].event : nil
+        let view = NSHostingView(rootView: Panel(monitor: monitor, size: size, detail: detail))
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size.dimensions), styleMask: .borderless, backing: .buffered,
             defer: false)
