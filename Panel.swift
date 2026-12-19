@@ -74,7 +74,7 @@ struct Panel: View {
                 Text(monitor.problem).foregroundStyle(.red)
             }
             Picker("", selection: $tab) {
-                Text("会话  \(monitor.snapshot.sessions.count)").tag(0)
+                Text("会话").tag(0)
                 Text("记录").tag(1)
                 Text("设置").tag(2)
             }.labelsHidden().pickerStyle(.segmented)
@@ -109,7 +109,6 @@ struct Panel: View {
                         Circle().fill(monitor.snapshot.issues[c] == nil ? accent : Color.orange).frame(
                             width: 6, height: 6)
                         Text(c.rawValue)
-                        Text("\(monitor.snapshot.counts[c,default:0])").foregroundStyle(.secondary)
                     }.font(.caption)
                 }
                 Spacer()
