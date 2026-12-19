@@ -9,6 +9,22 @@ struct PanelSize {
     }
 }
 
+enum PopupAnchor {
+    // AppKit coordinates are global, with the menu bar along maxY. A secondary
+    // display can report no reserved menu area while its menu bar is inactive.
+    static func fallback(
+        click: CGPoint, button: CGRect, screen: CGRect, visible: CGRect, barHeight: CGFloat
+    ) -> CGRect? {
+        let height = max(barHeight, button.height, screen.maxY - visible.maxY)
+        guard click.x >= screen.minX, click.x < screen.maxX,
+            click.y <= screen.maxY, click.y >= screen.maxY - height - 4,
+            !button.insetBy(dx: -2, dy: -4).contains(click)
+        else { return nil }
+        let x = min(max(click.x, screen.minX + 1), screen.maxX - 1)
+        return CGRect(x: x - 1, y: screen.maxY - height, width: 2, height: 2)
+    }
+}
+
 struct PageLayout {
     static let pageSize = 6
     let pages: Int

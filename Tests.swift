@@ -1,9 +1,52 @@
+import AppKit
 import Foundation
 import SQLite3
 
 @main
 enum RelayTests {
+    // Opt-in check on a real Mac. Click the installed app's icon and keep the pointer still.
+    // Only inspect window bounds; do not synthesize clicks or request screen capture.
+    static func checkPopup() {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "local.agentrelay.mac")
+        precondition(apps.count == 1, "Launch one copy of Agent Relay first")
+        let pid = apps[0].processIdentifier
+        func frame() -> CGRect? {
+            let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+            for row in windows ?? [] where row[kCGWindowOwnerPID as String] as? pid_t == pid {
+                if let data = row[kCGWindowBounds as String] as? [String: Any],
+                    let rect = CGRect(dictionaryRepresentation: data as CFDictionary), rect.height > 250
+                {
+                    return rect
+                }
+            }
+            return nil
+        }
+        precondition(frame() == nil, "Close the panel before starting")
+        print("Click the Agent Relay icon on the test display and keep the pointer over it.")
+        let timeout = ProcessInfo.processInfo.systemUptime + 20
+        while frame() == nil && ProcessInfo.processInfo.systemUptime < timeout {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        guard let click = CGEvent(source: nil)?.location, frame() != nil else { fatalError("No popup") }
+        Thread.sleep(forTimeInterval: 0.7)
+        var display = CGDirectDisplayID()
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(click, 1, &display, &count) == .success, count == 1,
+            let panel = frame()
+        else { fatalError("No popup or display at click") }
+        let screen = CGDisplayBounds(display)
+        let x = min(max(click.x, screen.minX + panel.width / 2), screen.maxX - panel.width / 2)
+        precondition(
+            abs(panel.midX - x) < 36 && abs(panel.minY - click.y) < 55,
+            "Popup is not below the clicked menu bar icon")
+        print("Popup aligned with the clicked icon.")
+    }
+
     static func main() throws {
+        if CommandLine.arguments.contains("--check-popup") {
+            checkPopup()
+            return
+        }
         var count = 0
         func check(_ condition: Bool, _ name: String) {
             precondition(condition, name)
@@ -269,6 +312,31 @@ enum RelayTests {
         check(!wouldSend, "fail closed on unwritable log")
         let frame = PanelSize(availableHeight: 540).dimensions
         check(frame.height < 540, "compact screen height")
+        // External display above the laptop: the proxy reports the far-right
+        // edge while the actual status item is more than 1,500 points away.
+        let external = CGRect(x: -857, y: 982, width: 3440, height: 1440)
+        let laptop = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let proxy = CGRect(x: 2551, y: 2389, width: 32, height: 29)
+        let click = CGPoint(x: 1022, y: 2407)
+        func anchor(_ at: CGPoint, on screen: CGRect, button: CGRect = .zero, inset: CGFloat = 0) -> CGRect? {
+            var visible = screen
+            visible.size.height -= inset
+            return PopupAnchor.fallback(click: at, button: button, screen: screen, visible: visible, barHeight: 22)
+        }
+        let corrected = anchor(click, on: external, button: proxy, inset: 31)
+        check(corrected?.midX == click.x && corrected?.minY == external.maxY - 31, "anchor at physical click")
+        check(anchor(click, on: external, button: proxy)?.minY == external.maxY - 29, "inactive menu bar")
+        check(anchor(click, on: laptop, button: proxy) == nil, "ignore a different display")
+        let actual = CGRect(x: 1006, y: 2394, width: 32, height: 29)
+        check(anchor(click, on: external, button: actual) == nil, "prefer correct native anchor")
+        check(anchor(CGPoint(x: 1022, y: 2100), on: external) == nil, "ignore pointer outside menu bar")
+        let top = CGPoint(x: 1022, y: laptop.maxY)
+        check(anchor(top, on: laptop, button: proxy, inset: 34)?.midX == top.x, "top pixel of lower display")
+        check(anchor(top, on: external, button: proxy) == nil, "shared edge belongs to the lower menu bar")
+        let left = CGPoint(x: external.minX, y: external.maxY)
+        check(anchor(left, on: external, button: proxy)?.minX == external.minX, "negative origin left edge")
+        let right = CGPoint(x: external.maxX - 0.5, y: external.maxY)
+        check(anchor(right, on: external)?.maxX == external.maxX, "right edge stays inside the screen")
         let pages = PageLayout(total: 8, requested: 0)
         check(pages.range == 0..<6 && pages.pages == 2, "six sessions per page")
         check(PageLayout(total: 4, requested: 0).range == 0..<4, "four sessions fit on one page")

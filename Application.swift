@@ -3,9 +3,10 @@ import Darwin
 import SwiftUI
 
 @main @MainActor
-final class Application: NSObject, NSApplicationDelegate {
+final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = Monitor()
     private let popup = NSPopover()
+    private var anchorPanel: NSPanel?
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var lockFile: Int32 = -1
 
@@ -53,6 +54,7 @@ final class Application: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(toggle)
         item.button?.imagePosition = .imageLeading
         popup.behavior = .transient
+        popup.delegate = self
         monitor.refreshBadge = { [weak self] count, paused in
             guard let b = self?.item.button else { return }
             let glyph = paused ? "pause.circle" : (count > 0 ? "timer.circle.fill" : "timer")
@@ -71,17 +73,56 @@ final class Application: NSObject, NSApplicationDelegate {
             popup.performClose(nil)
             return
         }
+        let mouseClick = NSApp.currentEvent?.type == .leftMouseUp
+        showPopup(at: mouseClick ? NSEvent.mouseLocation : nil)
+    }
+    private func showPopup(at click: NSPoint?) {
         guard let b = item.button else { return }
         monitor.refresh()
-        let screen = b.window?.screen ?? NSScreen.main
+        var screen = b.window?.screen ?? NSScreen.main
+        var anchor: NSView = b
+        if let click, let window = b.window {
+            let button = window.convertToScreen(b.convert(b.bounds, to: nil))
+            for display in NSScreen.screens {
+                guard
+                    let rect = PopupAnchor.fallback(
+                        click: click, button: button, screen: display.frame, visible: display.visibleFrame,
+                        barHeight: NSStatusBar.system.thickness)
+                else { continue }
+                // The status button's proxy window can still be at the screen edge
+                // when its click arrives. Keep a stable anchor until the popover closes.
+                let panel = NSPanel(
+                    contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered, defer: false)
+                panel.backgroundColor = .clear
+                panel.isOpaque = false
+                panel.hasShadow = false
+                panel.ignoresMouseEvents = true
+                panel.level = .statusBar
+                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+                panel.orderFront(nil)
+                anchorPanel = panel
+                anchor = panel.contentView ?? b
+                screen = display
+                break
+            }
+        }
         let size = PanelSize(availableHeight: screen?.visibleFrame.height ?? 720)
         popup.contentViewController = NSHostingController(rootView: Panel(monitor: monitor, size: size))
         popup.contentSize = size.dimensions
         NSApp.activate(ignoringOtherApps: true)
-        popup.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        popup.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        if !popup.isShown { releaseAnchor() }
+    }
+    func popoverDidClose(_ notification: Notification) {
+        releaseAnchor()
+    }
+    private func releaseAnchor() {
+        anchorPanel?.orderOut(nil)
+        anchorPanel = nil
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !popup.isShown { toggle() }
+        if !popup.isShown { showPopup(at: nil) }
         return true
     }
     func preview(_ path: String) {
