@@ -290,6 +290,25 @@ struct RelayState: Codable {
         scheduledScopes = nil
     }
 
+    func scanInterval(for snapshot: Snapshot, now: Date) -> TimeInterval {
+        // An unavailable source can still have a pending ticket. Do not treat it as idle.
+        var interval: TimeInterval = scheduledAutomatically.isEmpty ? 60 : 15
+        for s in snapshot.sessions where !hidden.contains(s.event) {
+            if s.phase == .running {
+                interval = min(interval, 20)
+            } else if s.phase.needsAttention && !spent.contains(s.ticket) {
+                interval = min(interval, 15)
+                if scheduledAutomatically.contains(s.ticket), let limit = deadlines[s.event] {
+                    let remaining = limit.timeIntervalSince(now)
+                    if remaining > 0 && remaining <= 60 {
+                        interval = min(interval, 5, max(0.25, remaining))
+                    }
+                }
+            }
+        }
+        return interval
+    }
+
     struct Update {
         var eligible = [Session]()
         var alerts = [Session]()
@@ -299,7 +318,7 @@ struct RelayState: Codable {
         guard !paused else { return result }
         if automaticFrom == nil { automaticFrom = now }
         if checksFrom == nil { checksFrom = now }
-        let rows = snapshot.sessions.filter { $0.phase != .stopped }
+        let rows = snapshot.sessions.filter { $0.phase != .stopped && snapshot.issues[$0.client] == nil }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
         for s in rows where s.event != s.legacyEvent {
@@ -310,18 +329,19 @@ struct RelayState: Codable {
                 if overdue.remove(s.legacyEvent) != nil { overdue.insert(s.event) }
             }
         }
-        // Keep only verified automatic countdowns. Legacy manual flags are never decoded.
+        // No rows from an unreadable source means "unknown", not "user took over".
+        let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
+        func unavailableSource(_ key: String) -> Bool { unavailable.contains(where: key.hasPrefix) }
         let valid = rows.filter { s in
             scheduledAutomatically.contains(s.ticket) && seen.contains(s.event) && !hidden.contains(s.event)
-                && deadlines[s.event] != nil && !spent.contains(s.ticket) && snapshot.issues[s.client] == nil
-                && reply(for: s) != nil
+                && deadlines[s.event] != nil && !spent.contains(s.ticket) && reply(for: s) != nil
         }
-        autoTickets?.formIntersection(valid.map(\.ticket))
+        let suspended = scheduledAutomatically.filter(unavailableSource)
+        autoTickets?.formIntersection(suspended.union(valid.map(\.ticket)))
         let retained = scheduledAutomatically
         scheduledScopes = scheduledScopes?.filter { retained.contains($0.key) }
-        let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
         func keep(_ key: String) -> Bool {
-            events.contains(key) || unavailable.contains(where: key.hasPrefix)
+            events.contains(key) || unavailableSource(key)
         }
         deadlines = deadlines.filter { keep($0.key) }
         seen = seen.filter(keep)
@@ -333,7 +353,7 @@ struct RelayState: Codable {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
                 if let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
                     !spent.contains(s.ticket), defaultUsed?.contains(s.id) != true || s.hasDistinctInput,
-                    snapshot.issues[s.client] == nil, let action = action(for: s)
+                    let action = action(for: s)
                 {
                     if let scope = action.scope {
                         if scheduledScopes == nil { scheduledScopes = [:] }
@@ -356,9 +376,11 @@ struct RelayState: Codable {
     }
     // This mutation must be durably saved BEFORE invoking the client. No automatic retries.
     mutating func claim(_ s: Session, current: Snapshot, now: Date) -> Bool {
+        // No attempt has been made: keep the original ticket and scope for a fresh read.
+        guard current.issues[s.client] == nil else { return false }
         defer { scheduledScopes?.removeValue(forKey: s.ticket) }
         guard automatic, !paused, scheduledAutomatically.contains(s.ticket), !spent.contains(s.ticket),
-            !hidden.contains(s.event), current.issues[s.client] == nil,
+            !hidden.contains(s.event),
             let limit = deadlines[s.event], now >= limit,
             let answer = reply(for: s), let live = current.sessions.first(where: { $0.id == s.id }),
             reply(for: live) == answer,

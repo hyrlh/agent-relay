@@ -9,7 +9,11 @@ private final class DB {
     enum Issue: Error { case read }
     private var db: OpaquePointer?
     init(_ file: URL) throws {
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { throw Issue.read }
+        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            db = nil
+            throw Issue.read
+        }
         sqlite3_busy_timeout(db, 400)
     }
     deinit { sqlite3_close(db) }
@@ -45,23 +49,48 @@ struct Reader {
     var dsh: URL { home.appendingPathComponent(".dsh/storages/session_projcache/sessions") }
     let days: Double = 3
 
-    func scan(at now: Date = Date()) -> Snapshot {
+    func scan(at now: Date? = nil, knownIssues: Set<Client> = []) -> Snapshot {
+        read(target: nil, at: now, knownIssues: knownIssues)
+    }
+
+    func recheck(_ session: Session, at now: Date? = nil) -> Snapshot {
+        read(target: session, at: now, knownIssues: [])
+    }
+
+    // Called on the scanner's utility worker or from the stand-alone --scan command.
+    // Retry only failed reads, never deliveries. Persistent failures get one probe per normal scan.
+    private func read(target: Session?, at date: Date?, knownIssues: Set<Client>) -> Snapshot {
         var result = Snapshot()
-        let since = now.addingTimeInterval(-days * 86400)
-        for client in Client.allCases {
-            do {
-                let list =
-                    try client == .codex ? readCodex(since: since, now: now) : readDSH(since: since, now: now)
-                result.counts[client] = list.count
-                result.sessions += list
-            } catch {
-                result.issues[client] = "无法验证本地会话，已停用该来源的续跑"
+        var pending = target.map { [$0.client] } ?? Client.allCases
+        for attempt in 1...3 {
+            if attempt > 1 { Thread.sleep(forTimeInterval: 2) }
+            let now = date ?? Date()
+            let since = now.addingTimeInterval(-days * 86400)
+            for client in pending {
+                do {
+                    let list: [Session]
+                    switch client {
+                    case .codex: list = try readCodex(since: since, now: now, key: target?.key)
+                    case .dsh: list = try readDSH(since: since, now: now, key: target?.key)
+                    }
+                    result.issues[client] = nil
+                    result.counts[client] = list.count
+                    result.sessions += list
+                } catch {
+                    result.issues[client] =
+                        target == nil
+                        ? "连续读取失败，已暂缓该来源的代发，将自动重试"
+                        : "会话复查连续失败，已暂缓本次代发"
+                }
             }
+            pending = pending.filter { result.issues[$0] != nil && !knownIssues.contains($0) }
+            if pending.isEmpty { break }
         }
         return result
     }
 
-    private func readCodex(since: Date, now: Date) throws -> [Session] {
+    private func readCodex(since: Date, now: Date, key: String?) throws -> [Session] {
+        if let key, !Signal.uuid(key) { return [] }
         let state = try DB(codex.appendingPathComponent("state_5.sqlite"))
         let hist = try DB(codex.appendingPathComponent("thread_history_1.sqlite"))
         let queue = try DB(codex.appendingPathComponent("queue_1.sqlite"))
@@ -69,11 +98,14 @@ struct Reader {
             $0[1] == "attached_thread_parent_id"
         }
         let parentColumn = hasParent ? "attached_thread_parent_id" : "NULL"
+        let filter = key == nil ? "ORDER BY updated_at DESC LIMIT 100" : "AND id=? LIMIT 1"
+        var arguments = [String(Int(since.timeIntervalSince1970))]
+        if let key { arguments.append(key) }
         let list = try state.rows(
             """
             SELECT id,cwd,name,\(parentColumn) FROM threads
-            WHERE archived=0 AND thread_source='user' AND updated_at>=? ORDER BY updated_at DESC LIMIT 100
-            """, [String(Int(since.timeIntervalSince1970))])
+            WHERE archived=0 AND thread_source='user' AND updated_at>=? \(filter)
+            """, arguments)
         var result = [Session]()
         for s in list where Signal.uuid(s[0]) {
             guard
@@ -288,16 +320,31 @@ struct Reader {
         return info
     }
 
-    private func readDSH(since: Date, now: Date) throws -> [Session] {
+    private func readDSH(since: Date, now: Date, key: String?) throws -> [Session] {
         let keys: Set<URLResourceKey> = [
             .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
         ]
-        let files = try fm.contentsOfDirectory(at: dsh, includingPropertiesForKeys: Array(keys))
+        let files: [URL]
+        if let key {
+            guard key.hasPrefix("session-"), Signal.uuid(String(key.dropFirst(8))) else { return [] }
+            files = [dsh.appendingPathComponent(key + ".json")]
+        } else {
+            files = try fm.contentsOfDirectory(at: dsh, includingPropertiesForKeys: Array(keys))
+        }
         var result = [Session]()
         for file in files where file.pathExtension == "json" {
             let id = file.deletingPathExtension().lastPathComponent
             guard id.hasPrefix("session-"), Signal.uuid(String(id.dropFirst(8))) else { continue }
-            let values = try file.resourceValues(forKeys: keys)
+            let values: URLResourceValues
+            do {
+                values = try file.resourceValues(forKeys: keys)
+            } catch let error as CocoaError
+                where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile
+            {
+                // A single removed session is not a failed source. Recheck the parent before treating it as gone.
+                guard try dsh.checkResourceIsReachable() else { throw error }
+                continue
+            }
             guard values.isRegularFile == true, values.isSymbolicLink != true,
                 let date = values.contentModificationDate, date >= since,
                 (values.fileSize ?? 0) < 16_000_000

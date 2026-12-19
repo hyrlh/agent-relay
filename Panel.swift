@@ -194,7 +194,7 @@ struct Panel: View {
                 VStack(spacing: 10) {
                     Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(accent)
                     Text(monitor.lastScan == nil ? "正在检查会话" : "没有符合条件的会话").font(.headline)
-                    Text("监控近 3 天的本机会话，每 20 秒刷新。").foregroundStyle(.secondary)
+                    Text("监控近 3 天的本机会话，按任务状态自动刷新。").foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity)
                 Spacer()
             } else {

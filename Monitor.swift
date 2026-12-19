@@ -37,7 +37,11 @@ final class Monitor: ObservableObject {
         }
         loadHistory()
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+    }
+    private func scheduleNextScan() {
+        guard problem.isEmpty, !state.paused else { return }
+        let delay = state.scanInterval(for: snapshot, now: Date())
+        timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
@@ -74,14 +78,20 @@ final class Monitor: ObservableObject {
         refresh()
     }
     func refresh() {
+        timer?.invalidate()
+        timer = nil
         guard problem.isEmpty, !busy, !state.paused else {
             badge()
             return
         }
         busy = true
         Task {
-            let snap = await Task.detached(priority: .utility) { Reader().scan() }.value
-            defer { busy = false }
+            defer {
+                busy = false
+                scheduleNextScan()
+            }
+            let knownIssues = Set(snapshot.issues.keys)
+            let snap = await Task.detached(priority: .utility) { Reader().scan(knownIssues: knownIssues) }.value
             guard !state.paused else { return }
             snapshot = snap
             let now = Date()
@@ -92,7 +102,14 @@ final class Monitor: ObservableObject {
                 notify("有 \(changes.alerts.count) 个会话需要查看", "请从菜单栏打开 Agent Relay。")
             }
             for session in changes.eligible {
-                let fresh = await Task.detached(priority: .utility) { Reader().scan() }.value
+                guard !state.paused, problem.isEmpty else { return }
+                guard state.scheduledAutomatically.contains(session.ticket) else { continue }
+                let fresh = await Task.detached(priority: .utility) { Reader().recheck(session) }.value
+                guard !state.paused, problem.isEmpty else { return }
+                if let issue = fresh.issues[session.client] {
+                    snapshot.issues[session.client] = issue
+                    continue
+                }
                 guard let command = Delivery(session, policy: state),
                     let deadline = state.deadlines[session.event],
                     state.claim(session, current: fresh, now: Date())

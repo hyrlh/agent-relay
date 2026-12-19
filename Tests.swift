@@ -34,6 +34,38 @@ enum RelayTests {
         var base = schedule()
         check(base.minutes == 60, "defaults")
         check(base.deadlines[ready.event] == deadline, "wait begins at prompt")
+        var outage = base
+        let unavailable = Snapshot(issues: [.codex: "unavailable"])
+        check(outage.process(unavailable, now: deadline).eligible.isEmpty, "no reply while source is unavailable")
+        check(
+            outage.scheduledAutomatically.contains(ready.ticket) && outage.deadlines[ready.event] == deadline,
+            "temporarily unreadable source keeps its countdown")
+        check(outage.process(snapshot, now: deadline).eligible.count == 1, "resume original timer on recovery")
+        check(!outage.claim(ready, current: unavailable, now: deadline), "never use stale data to send")
+        check(outage.claim(ready, current: snapshot, now: deadline), "recover a deferred verification once")
+        check(!outage.claim(ready, current: snapshot, now: deadline), "no repeat after recovery")
+        var recovered = base
+        let cached = Snapshot(sessions: [ready], issues: [.codex: "unavailable"])
+        let duringFailure = recovered.process(cached, now: deadline)
+        check(duringFailure.alerts.isEmpty && duringFailure.eligible.isEmpty, "do not trust a cached row")
+        _ = recovered.process(Snapshot(sessions: [running]), now: deadline)
+        check(recovered.scheduledAutomatically.isEmpty, "user takeover during outage cancels the old timer")
+        check(base.scanInterval(for: snapshot, now: start) == 15, "pending task interval")
+        check(base.scanInterval(for: snapshot, now: deadline.addingTimeInterval(-61)) == 15, "before last minute")
+        check(base.scanInterval(for: snapshot, now: deadline.addingTimeInterval(-60)) == 5, "last minute")
+        check(base.scanInterval(for: snapshot, now: deadline.addingTimeInterval(-2)) == 2, "wake at deadline")
+        check(base.scanInterval(for: snapshot, now: deadline) == 15, "no polling spin for overdue replies")
+        check(base.scanInterval(for: unavailable, now: deadline) == 15, "suspended timer is not idle")
+        let empty = RelayState()
+        check(empty.scanInterval(for: Snapshot(), now: start) == 60, "idle scan interval")
+        let inactive = Snapshot(sessions: [fixture(.done), fixture(.stopped)])
+        check(empty.scanInterval(for: inactive, now: start) == 60, "completed and interrupted sessions are idle")
+        check(empty.scanInterval(for: Snapshot(sessions: [running]), now: start) == 20, "running scan interval")
+        let mixed = Snapshot(sessions: [running, fixture(.pendingApproval, "manual")])
+        check(empty.scanInterval(for: mixed, now: start) == 15, "waiting takes precedence over running")
+        var ignoredTasks = empty
+        ignoredTasks.dismiss(mixed.sessions[1])
+        check(ignoredTasks.scanInterval(for: mixed, now: start) == 20, "ignored requests do not speed up polling")
         check(base.process(snapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "59:59")
         check(base.process(snapshot, now: deadline).eligible.count == 1, "60:00")
         let storage = Storage(file: folder.appendingPathComponent("state.json"))
@@ -125,6 +157,19 @@ enum RelayTests {
         check(
             multi.scheduledAutomatically == [request.ticket, other.ticket],
             "all eligible clients scheduled without manual setup")
+        var interruptedRead = multi
+        let onlyDSH = Snapshot(sessions: [other], issues: [.codex: "busy"])
+        let whenDue = asked.addingTimeInterval(3600)
+        let partial = interruptedRead.process(onlyDSH, now: whenDue)
+        check(partial.eligible.map(\.ticket) == [other.ticket], "one failure cannot block the healthy source")
+        check(interruptedRead.claim(other, current: onlyDSH, now: whenDue), "healthy source can proceed")
+        try storage.save(interruptedRead)
+        interruptedRead = try storage.read()
+        check(
+            interruptedRead.process(both, now: whenDue).eligible.map(\.ticket) == [request.ticket],
+            "only deferred source resumes after restart")
+        interruptedRead.skip(request)
+        check(interruptedRead.process(both, now: whenDue).eligible.isEmpty, "skip still wins after recovery")
         multi.skip(request)
         try storage.save(multi)
         multi = try storage.read()
@@ -285,6 +330,60 @@ enum RelayTests {
             a.issues.isEmpty && a.sessions.count == 2 && a.sessions.allSatisfy { $0.phase == .ready },
             "read both fixtures")
         let dsh = a.sessions.first { $0.client == .dsh }!
+        let codex = a.sessions.first { $0.client == .codex }!
+        for job in [codex, dsh] {
+            let one = reader.recheck(job, at: start)
+            check(
+                one.issues.isEmpty && one.counts == [job.client: 1] && one.sessions.map(\.event) == [job.event],
+                "preflight rechecks just the target in its own client")
+            var dispatch = RelayState()
+            _ = dispatch.process(Snapshot(), now: start.addingTimeInterval(-1))
+            _ = dispatch.process(a, now: start)
+            check(dispatch.claim(job, current: one, now: deadline), "one matching session suffices to revalidate")
+        }
+        let dshFile = reader.dsh.appendingPathComponent(id + ".json")
+        let secondFile = reader.dsh.appendingPathComponent("session-" + UUID().uuidString + ".json")
+        try FileManager.default.moveItem(at: dshFile, to: secondFile)
+        let disappeared = reader.recheck(dsh, at: start)
+        check(disappeared.issues.isEmpty && disappeared.sessions.isEmpty, "removed target is not a read outage")
+        try FileManager.default.copyItem(at: secondFile, to: dshFile)
+        check(reader.recheck(dsh, at: start).sessions.map(\.key) == [id], "ignore other DSH sessions")
+        try FileManager.default.moveItem(at: secondFile, to: folder.appendingPathComponent("other.json"))
+        // Exercise the actual --scan entry point with a transient writer lock, never the user's databases.
+        if let executable = ProcessInfo.processInfo.environment["AGENT_RELAY_TEST_BIN"] {
+            var writer: OpaquePointer?
+            check(
+                sqlite3_open(reader.codex.appendingPathComponent("state_5.sqlite").path, &writer) == SQLITE_OK,
+                "open isolated writer")
+            defer { sqlite3_close(writer) }
+            check(sqlite3_exec(writer, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK, "hold writer lock")
+            let isolated = reader.recheck(dsh, at: start)
+            check(
+                isolated.issues.isEmpty && isolated.sessions.first?.key == id,
+                "DSH recheck never needs the locked Codex database")
+            let repeated = reader.scan(at: start, knownIssues: [.codex])
+            check(
+                repeated.issues[.codex] != nil && repeated.sessions.map(\.key) == [id],
+                "persistent Codex issue does not discard healthy DSH sessions")
+            let scan = Process()
+            scan.executableURL = URL(fileURLWithPath: executable)
+            scan.arguments = ["--scan"]
+            scan.environment = ["HOME": folder.path, "CFFIXED_USER_HOME": folder.path]
+            let output = Pipe()
+            scan.standardOutput = output
+            try scan.run()
+            Thread.sleep(forTimeInterval: 1)
+            let waitingToRetry = scan.isRunning
+            check(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil) == SQLITE_OK, "release writer lock")
+            scan.waitUntilExit()
+            let report = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            check(
+                scan.terminationStatus == 0 && report.contains("Codex OK") && report.contains("DSH OK"),
+                "transient SQLite contention must recover before an alert")
+            check(waitingToRetry, "scan does not return a failure after the first busy timeout")
+            let restored = reader.scan(at: start, knownIssues: [.codex])
+            check(restored.issues.isEmpty && restored.sessions.count == 2, "successful read clears source warning")
+        }
         let name = String(repeating: "多任务长标题", count: 11)
         let payload: [String: Any] = [
             "record": [
@@ -306,6 +405,8 @@ enum RelayTests {
         sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
         let b = reader.scan(at: start)
         check(b.sessions.count == 1 && b.sessions[0].phase == .question, "queued Codex and pending DSH")
+        check(reader.recheck(codex, at: start).sessions.isEmpty, "targeted check respects the Codex input queue")
+        check(reader.recheck(dsh, at: start).sessions.first?.phase == .question, "recheck sees a new DSH question")
         try writeDSH(active: false, open: true)
         check(reader.scan(at: start).sessions.first?.phase == .running, "active DSH")
         check(reader.scan(at: deadline).sessions.first?.phase == .stalled, "stalled DSH")
@@ -333,6 +434,14 @@ enum RelayTests {
         check(
             codexKeys() == [uuid, independent],
             "suppress shared attached turn, keep independent same-title conversations")
+        check(reader.recheck(codex, at: start).sessions.map(\.key) == [uuid], "exclude other Codex threads")
+        let mirror = Session(
+            client: .codex, key: shadow, turn: "turn1", title: "", phase: .ready,
+            changed: start, cwd: "/tmp", revision: "")
+        check(reader.recheck(mirror, at: start).sessions.isEmpty, "no preflight for an attached mirror")
+        sql("state_5.sqlite", "UPDATE threads SET archived=1 WHERE id='\(uuid)';")
+        check(reader.recheck(codex, at: start).sessions.isEmpty, "targeted check excludes archived threads")
+        sql("state_5.sqlite", "UPDATE threads SET archived=0 WHERE id='\(uuid)';")
         sql(
             "thread_history_1.sqlite",
             """
@@ -340,6 +449,7 @@ enum RelayTests {
             INSERT INTO thread_turns VALUES('\(independent)','failure','failed',1799999900,1800000000,NULL,2);
             """)
         check(codexKeys() == [independent], "ignore interrupted parent and its historical mirror, retain failures")
+        check(reader.recheck(codex, at: start).sessions.isEmpty, "targeted check respects interruption")
         sql(
             "thread_history_1.sqlite",
             """
@@ -633,6 +743,15 @@ enum RelayTests {
             "new Git question uses existing waiting time after upgrade")
 
         _ = rules.process(projectSnapshot, now: start)
+        var deferredCheck = rules
+        _ = deferredCheck.process(unavailable, now: deadline)
+        check(
+            !deferredCheck.claim(prompt, current: unavailable, now: deadline)
+                && deferredCheck.scheduledScopes?[prompt.ticket] == scope,
+            "retain Git directory during read errors")
+        check(
+            deferredCheck.claim(prompt, current: projectSnapshot, now: deadline),
+            "verify original Git directory on recovery")
         check(
             rules.process(projectSnapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty,
             "do not act before deadline")
