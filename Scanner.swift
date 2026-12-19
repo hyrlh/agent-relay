@@ -202,7 +202,7 @@ struct Reader {
             ? ProjectCheck.match(row[4]) : nil
         if let check {
             phase = .projectCheck
-            reason = "完整匹配单项只读请求「\(check.rawValue)」。仅在提问前已有对应授权时自动答复。"
+            reason = "完整匹配单项 Git 只读请求「\(check.rawValue)」。"
         } else if let phrase {
             phase = .approval
             reason = (questions.isEmpty ? "正文" : "问题标题") + "含请求用语「\(phrase)」，尚未核实系统审批。"
@@ -368,7 +368,7 @@ struct Reader {
             if phase.needsAttention {
                 let check = phase == .projectCheck ? ProjectCheck.match(response) : nil
                 let reason =
-                    check.map { "DSH 单项只读请求「\($0.rawValue)」，需要提问前已授予的项目权限。" }
+                    check.map { "DSH 单项 Git 只读请求「\($0.rawValue)」。" }
                     ?? Signal.consentPhrase(String(response.suffix(400))).map {
                         "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
                     } ?? "根据 DSH 最近一轮的回复摘要判断。"

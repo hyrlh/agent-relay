@@ -52,7 +52,7 @@ enum Phase: String, Codable {
     }
 }
 
-// A rule supplies a previously chosen, specific answer to a complete chat question.
+// Only supply a fixed answer to a complete chat question.
 // Never interpret command lines, option text, or a pending native permission request.
 enum ProjectCheck: String, Codable, CaseIterable {
     case status = "git status"
@@ -111,13 +111,6 @@ struct ProjectScope: Codable, Hashable {
         let identifier = "\(device):\(inode):\(path)"
         digest = SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
     }
-}
-
-struct ProjectGrant: Codable, Identifiable {
-    let id: UUID
-    let scope: ProjectScope
-    let check: ProjectCheck
-    let enabledAt: Date
 }
 
 // Keep diagnostic metadata in memory only. Persistent keys never include the message or answer.
@@ -247,57 +240,42 @@ struct RelayState: Codable {
     var automaticEnabled: Bool?
     var autoTickets: Set<String>?
     var defaultUsed: Set<String>?
-    var projectGrants: [ProjectGrant]?
-    // A pending reply is tied to the original grant, even if another directory
-    // also allows the very same check.
-    var scheduledGrants: [String: UUID]?
+    // The first scan with global Git replies must not pick up pre-upgrade requests.
+    var checksFrom: Date?
+    // Bind each countdown to the directory seen at scheduling, not to a permission list.
+    var scheduledScopes: [String: ProjectScope]?
     var automatic: Bool { automaticEnabled ?? true }
     var scheduledAutomatically: Set<String> { autoTickets ?? [] }
-    func grant(_ check: ProjectCheck, in scope: ProjectScope) -> ProjectGrant? {
-        projectGrants?.first { $0.scope == scope && $0.check == check }
-    }
-    mutating func grantFuture(_ check: ProjectCheck, in scope: ProjectScope, now: Date) {
-        guard grant(check, in: scope) == nil else { return }
-        let rule = ProjectGrant(id: UUID(), scope: scope, check: check, enabledAt: now)
-        projectGrants = (projectGrants ?? []) + [rule]
-    }
-    mutating func revoke(_ grant: ProjectGrant, in snapshot: Snapshot) {
-        projectGrants?.removeAll { $0.id == grant.id }
-        for s in snapshot.sessions where scheduledGrants?[s.ticket] == grant.id {
-            skip(s)
-        }
-        for (ticket, id) in scheduledGrants ?? [:] where id == grant.id {
-            autoTickets?.remove(ticket)
-            scheduledGrants?.removeValue(forKey: ticket)
-        }
-    }
-    func matchingGrant(for s: Session) -> ProjectGrant? {
+
+    private func action(for s: Session) -> (reply: String, scope: ProjectScope?)? {
+        guard automatic && !paused else { return nil }
+        if let reply = s.phase.reply { return (reply, nil) }
         guard s.phase == .projectCheck, let info = s.evidence, let check = info.check,
             info.questionCount == 0, info.requestKey != nil, !info.superseded, info.inputAt == nil,
-            let askedAt = info.askedAt, let scope = s.projectScope, let rule = grant(check, in: scope),
-            askedAt > rule.enabledAt, s.client != .dsh || (info.turnStart ?? .distantPast) > rule.enabledAt
+            let askedAt = info.askedAt, let automaticFrom, let checksFrom
         else { return nil }
-        return rule
+        let since = max(automaticFrom, checksFrom)
+        guard askedAt > since, s.client != .dsh || (info.turnStart ?? .distantPast) > since,
+            let scope = s.projectScope
+        else { return nil }
+        if scheduledAutomatically.contains(s.ticket), scheduledScopes?[s.ticket] != scope { return nil }
+        return (check.reply, scope)
     }
     func reply(for s: Session) -> String? {
-        guard automatic && !paused else { return nil }
-        if s.phase != .projectCheck { return s.phase.reply }
-        guard let rule = matchingGrant(for: s) else { return nil }
-        if scheduledAutomatically.contains(s.ticket), scheduledGrants?[s.ticket] != rule.id { return nil }
-        return rule.check.reply
+        action(for: s)?.reply
     }
     mutating func setAutomatic(_ enabled: Bool, now: Date) {
         automaticEnabled = enabled
         automaticFrom = now
         if !enabled {
             autoTickets = []
-            scheduledGrants = nil
+            scheduledScopes = nil
         }
     }
 
     mutating func skip(_ s: Session) {
         guard autoTickets?.remove(s.ticket) != nil else { return }
-        scheduledGrants?.removeValue(forKey: s.ticket)
+        scheduledScopes?.removeValue(forKey: s.ticket)
         // Keep the event in seen so the next scan cannot restart this countdown.
         deadlines.removeValue(forKey: s.event)
         overdue.remove(s.event)
@@ -309,7 +287,7 @@ struct RelayState: Codable {
     mutating func pause() {
         paused = true
         autoTickets = []
-        scheduledGrants = nil
+        scheduledScopes = nil
     }
 
     struct Update {
@@ -320,6 +298,7 @@ struct RelayState: Codable {
         var result = Update()
         guard !paused else { return result }
         if automaticFrom == nil { automaticFrom = now }
+        if checksFrom == nil { checksFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
@@ -333,12 +312,13 @@ struct RelayState: Codable {
         }
         // Keep only verified automatic countdowns. Legacy manual flags are never decoded.
         let valid = rows.filter { s in
-            reply(for: s) != nil && seen.contains(s.event) && !hidden.contains(s.event)
+            scheduledAutomatically.contains(s.ticket) && seen.contains(s.event) && !hidden.contains(s.event)
                 && deadlines[s.event] != nil && !spent.contains(s.ticket) && snapshot.issues[s.client] == nil
+                && reply(for: s) != nil
         }
         autoTickets?.formIntersection(valid.map(\.ticket))
         let retained = scheduledAutomatically
-        scheduledGrants = scheduledGrants?.filter { retained.contains($0.key) }
+        scheduledScopes = scheduledScopes?.filter { retained.contains($0.key) }
         let unavailable = snapshot.issues.keys.map { $0.rawValue + "/" }
         func keep(_ key: String) -> Bool {
             events.contains(key) || unavailable.contains(where: key.hasPrefix)
@@ -351,14 +331,13 @@ struct RelayState: Codable {
             guard s.phase.needsAttention, !hidden.contains(s.event) else { continue }
             if seen.insert(s.event).inserted {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
-                if automatic, let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
-                    reply(for: s) != nil, !spent.contains(s.ticket),
-                    defaultUsed?.contains(s.id) != true || s.hasDistinctInput, snapshot.issues[s.client] == nil
+                if let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
+                    !spent.contains(s.ticket), defaultUsed?.contains(s.id) != true || s.hasDistinctInput,
+                    snapshot.issues[s.client] == nil, let action = action(for: s)
                 {
-                    if s.phase == .projectCheck {
-                        guard let rule = matchingGrant(for: s) else { continue }
-                        if scheduledGrants == nil { scheduledGrants = [:] }
-                        scheduledGrants?[s.ticket] = rule.id
+                    if let scope = action.scope {
+                        if scheduledScopes == nil { scheduledScopes = [:] }
+                        scheduledScopes?[s.ticket] = scope
                     }
                     autoTickets = scheduledAutomatically.union([s.ticket])
                 }
@@ -377,7 +356,7 @@ struct RelayState: Codable {
     }
     // This mutation must be durably saved BEFORE invoking the client. No automatic retries.
     mutating func claim(_ s: Session, current: Snapshot, now: Date) -> Bool {
-        defer { scheduledGrants?.removeValue(forKey: s.ticket) }
+        defer { scheduledScopes?.removeValue(forKey: s.ticket) }
         guard automatic, !paused, scheduledAutomatically.contains(s.ticket), !spent.contains(s.ticket),
             !hidden.contains(s.event), current.issues[s.client] == nil,
             let limit = deadlines[s.event], now >= limit,
@@ -426,7 +405,6 @@ struct Decision: Codable, Identifiable {
     let action: String
     let reason: String
     let trigger: String
-    let grantID: UUID?
     let deadline: Date
     let at: Date
     var result: String?
@@ -439,8 +417,7 @@ struct Decision: Codable, Identifiable {
         turn = s.turn
         action = delivery.reply
         reason = s.phase.rawValue
-        grantID = delivery.grantID
-        trigger = grantID == nil ? "默认到时" : "项目预授权"
+        trigger = "默认到时"
         self.deadline = deadline
         at = now
     }

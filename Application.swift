@@ -91,8 +91,8 @@ final class Application: NSObject, NSApplicationDelegate {
         let examples: [(Client, Phase, String)] = [
             (.codex, .ready, "检查单元测试结果"),
             (.dsh, .pendingApproval, "等待确认发布测试版本"),
-            (.codex, .choice, "选择应用图标配色"),
-            (.codex, .running, "对比两次构建的测试结果"), (.dsh, .question, "配置参数待核对"),
+            (.codex, .projectCheck, "核对工作区变更"),
+            (.codex, .choice, "选择应用图标配色"), (.dsh, .question, "配置参数待核对"),
             (.codex, .running, "多端测试"), (.codex, .running, "检查模拟样本"), (.codex, .running, "本地验证"),
         ]
         for (n, e) in examples.enumerated() {
@@ -102,10 +102,13 @@ final class Application: NSObject, NSApplicationDelegate {
                     changed: date.addingTimeInterval(-482 - Double(n)), cwd: n == 2 ? "/tmp" : "", revision: ""))
         }
         snap.sessions[2].evidence = Evidence(
+            reason: "完整匹配单项 Git 只读请求「git status」。", askedAt: date.addingTimeInterval(-484),
+            requestKey: "demo-git", check: .status)
+        snap.sessions[3].evidence = Evidence(
             reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1, laterTools: 2)
         monitor.snapshot = snap
         monitor.lastScan = date
-        monitor.state.automaticFrom = date.addingTimeInterval(-3600)
+        _ = monitor.state.process(Snapshot(), now: date.addingTimeInterval(-3600))
         _ = monitor.state.process(snap, now: date)
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
         let detail = CommandLine.arguments.contains("--details") ? snap.sessions[2].event : nil

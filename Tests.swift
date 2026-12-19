@@ -162,7 +162,9 @@ enum RelayTests {
         check(pending.scheduledAutomatically.isEmpty, "prevent repeated automatic replies")
         _ = pending.process(Snapshot(sessions: [fresh(.format, "later", due, distinct: true)]), now: due)
         check(pending.scheduledAutomatically.count == 1, "new independent input unlocks another turn")
-        for phase in [Phase.approval, .question, .failed, .stopped, .stalled, .running] {
+        for phase in [
+            Phase.approval, .pendingApproval, .question, .choice, .followUp, .failed, .stopped, .stalled, .running,
+        ] {
             var v = RelayState()
             _ = v.process(Snapshot(), now: start)
             let snap = Snapshot(sessions: [fresh(phase, "blocked", asked)])
@@ -525,12 +527,12 @@ enum RelayTests {
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: second)
         check(
             ProjectScope(client: .codex, directory: alias.path) != scope,
-            "retargeting a link cannot inherit an existing grant")
+            "retargeting a link changes the countdown scope")
         check(ProjectScope(client: .codex, directory: project.path + "\u{0}suffix") == nil, "reject embedded NUL")
         check(scope != dshScope, "separate clients")
         check(
             ProjectScope(client: .codex, directory: "/") == nil
-                && ProjectScope(client: .codex, directory: "relative") == nil, "no unscoped approvals")
+                && ProjectScope(client: .codex, directory: "relative") == nil, "no unscoped Git replies")
         for kind in ProjectCheck.allCases {
             let q = "是否允许我执行 \(kind.rawValue)？"
             check(ProjectCheck.match(q) == kind, "exact prompt")
@@ -547,7 +549,7 @@ enum RelayTests {
         ) -> Session {
             let stamp = time ?? start
             return Session(
-                client: client, key: client == .codex ? uuid : id, turn: "grant", title: "test",
+                client: client, key: client == .codex ? uuid : id, turn: "git", title: "test",
                 phase: .projectCheck, changed: stamp, cwd: (dir ?? project).path, revision: "r1",
                 evidence: Evidence(
                     reason: "test", askedAt: stamp, requestKey: request, check: kind, turnStart: stamp))
@@ -557,60 +559,130 @@ enum RelayTests {
         var rules = RelayState()
         let before = start.addingTimeInterval(-10)
         _ = rules.process(Snapshot(), now: before)
-        check(Delivery(prompt, policy: rules) == nil, "no implicit grant")
-        rules.grantFuture(.status, in: scope, now: before)
-        rules.grantFuture(.status, in: scope, now: before)
-        let grant = rules.grant(.status, in: scope)!
-        check(rules.projectGrants?.count == 1, "one grant per action and scope")
-        check(rules.reply(for: projectPrompt(time: before)) == nil, "no retroactive approval")
-        check(rules.reply(for: projectPrompt(.latest)) == nil, "separate actions")
-        check(rules.reply(for: projectPrompt(dir: second)) == nil, "separate directories")
-        check(rules.reply(for: projectPrompt(client: .dsh)) == nil, "separate clients")
+        for client in Client.allCases {
+            for kind in ProjectCheck.allCases {
+                for dir in [project, second] {
+                    let job = projectPrompt(kind, client: client, dir: dir)
+                    let current = Snapshot(sessions: [job])
+                    var state = rules
+                    _ = state.process(current, now: start)
+                    check(
+                        state.scheduledAutomatically == [job.ticket],
+                        "new Git check schedules without project setup")
+                    check(
+                        state.process(current, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "Git 59:59")
+                    check(state.process(current, now: deadline).eligible.map(\.event) == [job.event], "Git 60:00")
+                    check(
+                        Delivery(job, policy: state)?.reply == kind.reply, "reply only for the requested Git check"
+                    )
+                    check(state.claim(job, current: current, now: deadline), "claim from either project or client")
+                }
+            }
+        }
+        check(Delivery(prompt) == nil, "no Git replies before initial scan")
+        check(rules.reply(for: projectPrompt(time: before)) == nil, "no retroactive Git replies")
+        check(rules.reply(for: fixture(.projectCheck)) == nil, "no reply without evidence")
+        check(
+            rules.reply(for: projectPrompt(dir: folder.appendingPathComponent("missing"))) == nil,
+            "missing directory")
         check(
             rules.reply(for: fixture(.pendingApproval)) == nil && rules.reply(for: fixture(.approval)) == nil,
             "no native or generic approvals")
-        rules.grantFuture(.diff, in: dshScope, now: before)
         let dshCommand = Delivery(projectPrompt(.diff, client: .dsh), policy: rules)
         check(
             dshCommand?.arguments.last == ProjectCheck.diff.reply
-                && dshCommand?.arguments.contains("read-only") == true, "DSH limited action")
+                && dshCommand?.arguments.contains("read-only") == true
+                && dshCommand?.arguments.contains("ask") == true, "DSH limited action")
+
+        // A v1.5 state can contain both an ordinary timer and an old project-specific timer.
+        let legacyCheck = projectPrompt(client: .dsh)
+        let oldID = UUID().uuidString
+        var previous = base
+        previous.minutes = 15
+        previous.notify = true
+        previous.autoTickets?.insert(legacyCheck.ticket)
+        previous.seen.insert(legacyCheck.event)
+        previous.deadlines[legacyCheck.event] = deadline
+        var v15 = try JSONSerialization.jsonObject(with: JSONEncoder().encode(previous)) as! [String: Any]
+        v15.removeValue(forKey: "checksFrom")
+        v15.removeValue(forKey: "scheduledScopes")
+        v15["projectGrants"] = [
+            [
+                "id": oldID, "scope": ["client": "DSH", "digest": dshScope.digest],
+                "check": "git status", "enabledAt": before.timeIntervalSinceReferenceDate,
+            ]
+        ]
+        v15["scheduledGrants"] = [legacyCheck.ticket: oldID]
+        try JSONSerialization.data(withJSONObject: v15).write(to: storage.file)
+        var upgradedChecks = try storage.read()
+        let atUpgrade = upgradedChecks.process(Snapshot(sessions: [ready, legacyCheck]), now: deadline)
+        check(atUpgrade.eligible.map(\.ticket) == [ready.ticket], "upgrade keeps non-Git timers only")
+        check(upgradedChecks.minutes == 15 && upgradedChecks.notify, "upgrade preserves settings")
+        try storage.save(upgradedChecks)
+        let cleanState = try String(contentsOf: storage.file, encoding: .utf8)
+        check(!cleanState.contains("projectGrants") && !cleanState.contains("scheduledGrants"), "drop old grants")
+        upgradedChecks = try storage.read()
+        check(
+            upgradedChecks.process(projectSnapshot, now: deadline).eligible.isEmpty,
+            "no unseen pre-upgrade Git reply")
+        let afterUpgrade = projectPrompt(time: deadline.addingTimeInterval(1), request: "new")
+        _ = upgradedChecks.process(Snapshot(sessions: [afterUpgrade]), now: afterUpgrade.changed)
+        check(
+            upgradedChecks.scheduledAutomatically == [afterUpgrade.ticket]
+                && upgradedChecks.deadlines[afterUpgrade.event] == afterUpgrade.changed.addingTimeInterval(900),
+            "new Git question uses existing waiting time after upgrade")
+
         _ = rules.process(projectSnapshot, now: start)
         check(
             rules.process(projectSnapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty,
             "do not act before deadline")
         try storage.save(rules)
         let serialized = try String(contentsOf: storage.file, encoding: .utf8)
-        check(!serialized.contains("sample-project"), "no directory saved in grant")
+        check(!serialized.contains("sample-project"), "no directory saved in countdown")
         var authorized = try storage.read()
         check(
-            authorized.process(projectSnapshot, now: deadline).eligible.count == 1, "permission survives restart")
+            authorized.process(projectSnapshot, now: deadline).eligible.count == 1,
+            "Git countdown survives restart")
         let command = Delivery(prompt, policy: authorized)!
         var swapped = rules
-        swapped.grantFuture(.status, in: ProjectScope(client: .codex, directory: second.path)!, now: before)
         let movedPrompt = projectPrompt(dir: second)
         let movedSnapshot = Snapshot(sessions: [movedPrompt])
         check(
             swapped.process(movedSnapshot, now: deadline).eligible.isEmpty,
-            "countdown cannot transfer to an independently authorized directory")
+            "countdown cannot transfer to another directory")
         check(
             !swapped.claim(movedPrompt, current: movedSnapshot, now: deadline),
             "reject cross-project countdown reuse")
-        check(
-            command.arguments.last == "同意仅执行 git status。" && command.grantID == grant.id,
-            "delivery tied to original rule")
+        check(command.arguments.last == "同意仅执行 git status。", "delivery limited to one check")
         let logEntry = Decision(prompt, delivery: command, deadline: deadline, now: deadline)
-        check(logEntry.grantID == grant.id && logEntry.trigger == "项目预授权", "audit grant id")
-        check(authorized.claim(prompt, current: projectSnapshot, now: deadline), "valid grant")
+        check(logEntry.trigger == "默认到时" && logEntry.action == ProjectCheck.status.reply, "audit global Git reply")
+        var oldLog = try JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as! [String: Any]
+        oldLog["grantID"] = oldID
+        oldLog["trigger"] = "项目预授权"
+        let oldEntry = try decoder.decode(Decision.self, from: JSONSerialization.data(withJSONObject: oldLog))
+        check(oldEntry.trigger == "项目预授权", "historical trigger remains readable")
+        check(authorized.claim(prompt, current: projectSnapshot, now: deadline), "valid Git check")
+        check(authorized.scheduledScopes?.isEmpty == true, "do not retain the directory after sending")
         check(!authorized.claim(prompt, current: projectSnapshot, now: deadline), "cannot deliver twice")
         var cancelled = rules
-        cancelled.revoke(grant, in: projectSnapshot)
+        cancelled.skip(prompt)
+        try storage.save(cancelled)
+        cancelled = try storage.read()
         check(
-            cancelled.scheduledAutomatically.isEmpty && cancelled.reply(for: prompt) == nil, "immediate revocation"
-        )
-        cancelled.grantFuture(.status, in: scope, now: deadline)
+            cancelled.process(projectSnapshot, now: deadline).eligible.isEmpty
+                && cancelled.scheduledAutomatically.isEmpty && cancelled.scheduledScopes?.isEmpty == true,
+            "skip Git reply survives restart")
+        cancelled = rules
+        cancelled.setAutomatic(false, now: start)
+        check(cancelled.scheduledAutomatically.isEmpty && cancelled.reply(for: prompt) == nil, "global disable")
+        cancelled.setAutomatic(true, now: deadline)
         check(
-            !cancelled.claim(prompt, current: projectSnapshot, now: deadline),
+            cancelled.process(projectSnapshot, now: deadline).eligible.isEmpty
+                && !cancelled.claim(prompt, current: projectSnapshot, now: deadline),
             "re-enabling cannot revive an old request")
+        var pausedChecks = rules
+        pausedChecks.pause()
+        check(!pausedChecks.claim(prompt, current: projectSnapshot, now: deadline), "pause cancels Git check")
         var changed = rules
         check(
             !changed.claim(prompt, current: Snapshot(sessions: [projectPrompt(.diff)]), now: deadline),
@@ -621,7 +693,7 @@ enum RelayTests {
             "changed prompt")
         var takeover = rules
         _ = takeover.process(Snapshot(sessions: [running]), now: deadline)
-        check(takeover.scheduledAutomatically.isEmpty, "manual reply cancels grant timer")
+        check(takeover.scheduledAutomatically.isEmpty, "manual reply cancels Git timer")
         sql("state_5.sqlite", "UPDATE threads SET cwd='\(project.path)' WHERE id='\(uuid)';")
         sql(
             historyFile,
@@ -632,7 +704,7 @@ enum RelayTests {
             """)
         let scanned = latest()
         check(
-            scanned.phase == .projectCheck && rules.matchingGrant(for: scanned)?.id == grant.id,
+            scanned.phase == .projectCheck && rules.reply(for: scanned) == ProjectCheck.status.reply,
             "match completed Codex turn")
         sql(historyFile, "UPDATE thread_turns SET status='inProgress',completed_at=NULL WHERE turn_id='policy';")
         check(Delivery(latest(), policy: rules) == nil, "never reply to in-progress turn")
@@ -643,7 +715,7 @@ enum RelayTests {
             historyFile,
             "UPDATE thread_items SET item_json=json_set(item_json,'$.questions',json('[{\"title\":\"是否允许我执行 git status？\"}]')) WHERE item_id='policy1';"
         )
-        check(Delivery(latest(), policy: rules) == nil, "structured permission excluded from project grants")
+        check(Delivery(latest(), policy: rules) == nil, "structured permission excluded from Git replies")
         func readDSHCheck(startMS: Int64?, text: String, busy: Bool = false) throws -> Session {
             var rows: [String: Any] = [
                 "approvalState": ["val": ["turnOpen": false]],
@@ -663,27 +735,27 @@ enum RelayTests {
         }
         let askDiff = "是否允许我执行 git diff？"
         let matched = try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff)
-        check(rules.matchingGrant(for: matched)?.check == .diff, "DSH complete turn matches its own grant")
+        check(rules.reply(for: matched) == ProjectCheck.diff.reply, "DSH complete turn matches Git check")
         for rejected in [
             try readDSHCheck(startMS: nil, text: askDiff),
             try readDSHCheck(startMS: 1_799_999_980_000, text: askDiff),
             try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff, busy: true),
             try readDSHCheck(startMS: 1_799_999_995_000, text: askDiff + " 并发布"),
         ] {
-            check(Delivery(rejected, policy: rules) == nil, "no DSH stale, uncertain, busy or composite grant")
+            check(Delivery(rejected, policy: rules) == nil, "no DSH stale, uncertain, busy or composite reply")
         }
         try FileManager.default.moveItem(at: project, to: folder.appendingPathComponent("renamed-original"))
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         check(
-            rules.matchingGrant(for: prompt) == nil
+            rules.reply(for: prompt) == nil
                 && !rules.claim(prompt, current: projectSnapshot, now: deadline),
-            "directory replacement invalidates grant")
+            "directory replacement invalidates the countdown")
         print("\(count) checks passed. Synthetic sessions only, no delivery.")
         if CommandLine.arguments.contains("--timer") {
             var timerState = RelayState()
             let now = Date()
             timerState.minutes = 1
-            let timerRequest = fresh(.ready, "timer", now)
+            let timerRequest = projectPrompt(.latest, time: now)
             let timerSnapshot = Snapshot(sessions: [timerRequest])
             _ = timerState.process(Snapshot(), now: now.addingTimeInterval(-1))
             _ = timerState.process(timerSnapshot, now: now)

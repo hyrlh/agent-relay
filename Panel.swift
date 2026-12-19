@@ -144,6 +144,14 @@ struct Panel: View {
                             Text(selected.client.rawValue + " · " + selected.key).textSelection(.enabled).font(
                                 .caption.monospaced())
                             Text(selected.phase.rawValue + " · " + explanation(selected))
+                            if selected.phase == .projectCheck {
+                                LabeledContent("工作目录", value: selected.cwd).textSelection(.enabled)
+                                if monitor.state.scheduledAutomatically.contains(selected.ticket),
+                                    let reply = monitor.state.reply(for: selected)
+                                {
+                                    LabeledContent("代发内容", value: reply)
+                                }
+                            }
                             if let info = selected.evidence {
                                 Divider()
                                 Text("判断依据").font(.headline)
@@ -174,10 +182,6 @@ struct Panel: View {
                             if let d = monitor.state.deadlines[selected.event] {
                                 Text("截止 " + d.formatted(date: .abbreviated, time: .standard)).foregroundStyle(
                                     .secondary)
-                            }
-                            if let scope = selected.projectScope {
-                                Divider()
-                                projectRules(selected, scope: scope)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -241,8 +245,8 @@ struct Panel: View {
         case .question: return "需在原会话回答"
         case .failed, .stalled: return "请检查原会话状态"
         case .running: return "正在监控本轮进展"
-        case .projectCheck: return monitor.state.deadlines[s.event] == nil ? "本次已跳过" : "仅提醒 · 详情可设置预授权"
-        case .ready, .format: return monitor.state.deadlines[s.event] == nil ? "本次已跳过" : "仅提醒"
+        case .ready, .format, .projectCheck:
+            return monitor.state.deadlines[s.event] == nil ? "本次已跳过" : "仅提醒"
         }
     }
 
@@ -342,34 +346,6 @@ struct Panel: View {
             }
         }.frame(maxWidth: .infinity)
     }
-    @ViewBuilder private func projectRules(_ session: Session, scope: ProjectScope) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text("项目预授权").font(.headline)
-            Text(session.client.rawValue + " · " + session.cwd).font(.caption.monospaced()).textSelection(.enabled)
-            Text("只对这个目录和客户端的新提问生效。到时发送下方答复，可随时撤销。")
-                .foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true)
-            ForEach(ProjectCheck.allCases, id: \.self) { check in
-                Toggle(
-                    isOn: Binding(
-                        get: { monitor.state.grant(check, in: scope) != nil },
-                        set: { enabled in
-                            if enabled {
-                                guard session.projectScope == scope else { return }
-                                monitor.state.grantFuture(check, in: scope, now: Date())
-                            } else if let grant = monitor.state.grant(check, in: scope) {
-                                monitor.state.revoke(grant, in: monitor.snapshot)
-                            }
-                            monitor.save()
-                        })
-                ) {
-                    HStack(spacing: 6) {
-                        Text(check.name)
-                        Text(check.reply).font(.caption.monospaced()).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.toggleStyle(.switch).controlSize(.small)
-            }
-        }
-    }
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -398,32 +374,8 @@ struct Panel: View {
                 .toggleStyle(.switch)
             if !monitor.notificationHint.isEmpty { Text(monitor.notificationHint).foregroundStyle(.orange) }
             Divider()
-            Text("项目预授权").font(.headline)
-            Text("在会话「详情」中按项目开启。仅发送事先选择的 Git 只读检查答复，不处理系统审批弹窗。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            ForEach(monitor.state.projectGrants ?? []) { grant in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(grant.scope.client.rawValue + " · " + grant.check.rawValue).font(.callout)
-                        let directory = monitor.snapshot.sessions.first {
-                            $0.client == grant.scope.client && $0.projectScope == grant.scope
-                        }?.cwd
-                        Text(directory ?? "目录标识 " + String(grant.scope.digest.prefix(10)))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
-                        Text(grant.enabledAt.formatted(date: .abbreviated, time: .standard)).font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("撤销") {
-                        monitor.state.revoke(grant, in: monitor.snapshot)
-                        monitor.save()
-                    }
-                    .controlSize(.small)
-                }
-            }
-            Divider()
             Text("如何使用").font(.headline)
-            Text("默认处理新出现的独立续跑提问和 Markdown / JSON 格式偏好。开启项目预授权可答复匹配的只读请求。每轮至多一次，可能消耗模型额度。")
+            Text("所有项目默认处理独立的继续提问、Markdown / JSON 格式选择，以及单项 git status、git diff、git log -1 请求。每轮最多代发一次，可能消耗模型额度。")
             Text("中断的会话会自动忽略。审批、业务选项和错误只提醒。暂停会取消待发送的自动回复。退出或睡眠期间不执行，恢复后重新核对。记录只显示代发操作及结果。")
                 .foregroundStyle(.secondary)
             Button("显示已忽略的状态") {
