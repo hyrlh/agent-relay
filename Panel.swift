@@ -54,7 +54,13 @@ struct Panel: View {
                         if let date = monitor.lastScan { Text(date, style: .time) }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer()
+                Picker("切换页面", selection: $tab) {
+                    Text("会话").tag(0)
+                    Text("记录").tag(1)
+                    Text("设置").tag(2)
+                }
+                .labelsHidden().pickerStyle(.segmented).font(.body)
+                .frame(maxWidth: .infinity)
                 Button {
                     monitor.refresh()
                 } label: {
@@ -84,12 +90,6 @@ struct Panel: View {
                     monitor.acknowledgeDeliveryProblem()
                 }.buttonStyle(.link).foregroundStyle(.orange)
             }
-            Picker("", selection: $tab) {
-                Text("会话").tag(0)
-                Text("记录").tag(1)
-                Text("设置").tag(2)
-            }.labelsHidden().pickerStyle(.segmented)
-
             Group {
                 if tab == 0 {
                     sessions
@@ -109,7 +109,14 @@ struct Panel: View {
                 Spacer()
                 Text(monitor.state.automatic ? "自动处理已开" : "仅提醒")
                 Button("退出") { NSApp.terminate(nil) }.buttonStyle(.link).padding(.leading, 8)
-            }.font(.caption).foregroundStyle(.secondary)
+            }
+            .overlay {
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                {
+                    Text("v\(version)").monospacedDigit()
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
         }
         .padding(16).frame(width: size.dimensions.width, height: size.dimensions.height)
         .background(Color(nsColor: .windowBackgroundColor))
