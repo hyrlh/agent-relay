@@ -235,10 +235,50 @@ enum Signal {
     }
 }
 
+struct ReadSample {
+    let client: Client
+    let failure: ReadFailure?
+    let at: Date
+}
+
 struct Snapshot {
     var sessions = [Session]()
-    var issues = [Client: String]()
+    var issues = [Client: ReadFailure]()
     var counts = [Client: Int]()
+    var reads = [ReadSample]()
+    var verifiedAt = [Client: Date]()
+
+    // Cache is memory-only and never participates in scheduling or preflight.
+    func forDisplay(previous: Snapshot, now: Date) -> Snapshot {
+        var view = self
+        for client in Client.allCases {
+            if issues[client] != nil {
+                view.sessions.removeAll { $0.client == client }
+                view.sessions += previous.sessions.filter { $0.client == client }
+                view.verifiedAt[client] = previous.verifiedAt[client]
+            } else {
+                view.verifiedAt[client] = reads.last { $0.client == client }?.at ?? now
+            }
+        }
+        return view
+    }
+}
+
+struct MenuBadge {
+    let count: Int
+    let paused: Bool
+    let warnings: [String]
+    var warning: Bool { !warnings.isEmpty }
+    var symbol: String {
+        if warning { return "exclamationmark.triangle.fill" }
+        if paused { return "pause.circle" }
+        return count > 0 ? "timer.circle.fill" : "timer"
+    }
+    var title: String { paused || count == 0 ? "" : " \(count)" }
+    var tooltip: String {
+        let normal = paused ? "已暂停" : "\(count) 个待处理会话"
+        return (["Agent Relay · " + normal] + warnings).joined(separator: "\n")
+    }
 }
 
 struct RelayState: Codable {
@@ -309,7 +349,7 @@ struct RelayState: Codable {
     func scanInterval(for snapshot: Snapshot, now: Date) -> TimeInterval {
         // An unavailable source can still have a pending ticket. Do not treat it as idle.
         var interval: TimeInterval = scheduledAutomatically.isEmpty ? 60 : 15
-        for s in snapshot.sessions where !hidden.contains(s.event) {
+        for s in snapshot.sessions where snapshot.issues[s.client] == nil && !hidden.contains(s.event) {
             if s.phase == .running {
                 interval = min(interval, 20)
             } else if s.phase.needsAttention && !spent.contains(s.ticket) {
@@ -416,6 +456,9 @@ struct RelayState: Codable {
 
 struct Storage {
     let file: URL
+    var diagnostics: DiagnosticLog {
+        DiagnosticLog(file: file.deletingLastPathComponent().appendingPathComponent("diagnostics.jsonl"))
+    }
     var journal: DecisionLog {
         DecisionLog(file: file.deletingLastPathComponent().appendingPathComponent("decisions.jsonl"))
     }
@@ -431,6 +474,39 @@ struct Storage {
             attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(state).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+}
+
+// Log transitions, not every poll. No paths, SQL, titles, session IDs or exception messages.
+struct DiagnosticLog {
+    struct Entry: Codable {
+        let at: Date
+        let client: Client
+        let event: String
+        let issue: ReadFailure
+    }
+    let file: URL
+    private var active = [Client: ReadFailure]()
+    private var pending = [Entry]()
+
+    init(file: URL) { self.file = file }
+
+    mutating func record(_ samples: [ReadSample]) throws {
+        for sample in samples {
+            let old = active[sample.client]
+            guard sample.failure != old, let issue = sample.failure ?? old else { continue }
+            pending.append(
+                Entry(
+                    at: sample.at, client: sample.client,
+                    event: sample.failure == nil ? "recovered" : "failed", issue: issue))
+            active[sample.client] = sample.failure
+        }
+        // Retry the diagnostics write even when a later scan is healthy. Stay bounded on a full disk.
+        if pending.count > 32 { pending.removeFirst(pending.count - 32) }
+        while let entry = pending.first {
+            try appendPrivateRecord(entry, to: file)
+            pending.removeFirst()
+        }
     }
 }
 
@@ -486,17 +562,21 @@ struct DecisionLog {
         return recent
     }
     func append(_ decision: Decision) throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var bytes = try encoder.encode(decision)
-        bytes.append(10)
-        let fd = Darwin.open(file.path, O_APPEND | O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-        let stream = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? stream.close() }
-        guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
-        try stream.write(contentsOf: bytes)
-        try stream.synchronize()
+        try appendPrivateRecord(decision, to: file)
     }
+}
+
+private func appendPrivateRecord(_ record: some Encodable, to file: URL) throws {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    var bytes = try encoder.encode(record)
+    bytes.append(10)
+    let fd = Darwin.open(file.path, O_APPEND | O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    let stream = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? stream.close() }
+    guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+    try stream.write(contentsOf: bytes)
+    try stream.synchronize()
 }

@@ -7,8 +7,8 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$out/AppIcon.iconset" "$app/Contents/Resources"
 xcrun swift Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-core=(Relay.swift Scanner.swift Dispatch.swift)
-xcrun swiftc -parse-as-library "${core[@]}" Monitor.swift Panel.swift Application.swift -o "$mac/AgentRelay"
+core=(Relay.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift)
+xcrun swiftc -parse-as-library "${core[@]}" Panel.swift Application.swift -o "$mac/AgentRelay"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Agent Relay</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.7.1</string>
-<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>1.8</string>
+<key>CFBundleVersion</key><string>12</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

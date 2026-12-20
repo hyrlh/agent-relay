@@ -16,7 +16,7 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             for c in Client.allCases {
                 let sessions = snapshot.sessions.filter { $0.client == c }
                 print(
-                    c.rawValue, snapshot.issues[c] ?? "OK", sessions.count,
+                    c.rawValue, snapshot.issues[c]?.message ?? "OK", sessions.count,
                     Dictionary(grouping: sessions, by: { $0.phase.rawValue }).mapValues(\.count))
             }
             exit(snapshot.issues.isEmpty ? 0 : 1)
@@ -55,12 +55,19 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.imagePosition = .imageLeading
         popup.behavior = .transient
         popup.delegate = self
-        monitor.refreshBadge = { [weak self] count, paused in
+        monitor.refreshBadge = { [weak self] badge in
             guard let b = self?.item.button else { return }
-            let glyph = paused ? "pause.circle" : (count > 0 ? "timer.circle.fill" : "timer")
-            b.image = NSImage(systemSymbolName: glyph, accessibilityDescription: "Agent Relay")
-            b.title = paused || count == 0 ? "" : " \(count)"
-            b.toolTip = paused ? "Agent Relay · 已暂停" : "Agent Relay · \(count) 个待处理会话"
+            let icon = NSImage(systemSymbolName: badge.symbol, accessibilityDescription: badge.tooltip)
+            if badge.warning,
+                let warning = icon?.withSymbolConfiguration(.init(paletteColors: [.black, .systemOrange]))
+            {
+                warning.isTemplate = false
+                b.image = warning
+            } else {
+                b.image = icon
+            }
+            b.title = badge.title
+            b.toolTip = badge.tooltip
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake),
@@ -151,6 +158,10 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.lastScan = date
         _ = monitor.state.process(Snapshot(), now: date.addingTimeInterval(-3600))
         _ = monitor.state.process(snap, now: date)
+        if CommandLine.arguments.contains("--warning") {
+            monitor.snapshot.issues[.codex] = ReadFailure(store: .state, reason: .busy, code: 5)
+            monitor.snapshot.verifiedAt[.codex] = date.addingTimeInterval(-90)
+        }
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
         let detail = CommandLine.arguments.contains("--details") ? snap.sessions[2].event : nil
         let view = NSHostingView(rootView: Panel(monitor: monitor, size: size, detail: detail))

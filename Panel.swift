@@ -34,19 +34,23 @@ struct Panel: View {
     }
 
     var body: some View {
+        let warning = monitor.menuBadge.warning
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 11) {
-                Image(systemName: "timer").font(.system(size: 21, weight: .medium))
+                Image(systemName: warning ? "exclamationmark.triangle.fill" : "timer")
+                    .font(.system(size: 21, weight: .medium))
                     .foregroundStyle(.white).frame(width: 39, height: 39)
                     .background(
                         LinearGradient(
-                            colors: [accent, .teal], startPoint: .bottomTrailing, endPoint: .topLeading),
+                            colors: warning ? [.orange, .red] : [accent, .teal],
+                            startPoint: .bottomTrailing, endPoint: .topLeading),
                         in: RoundedRectangle(cornerRadius: 12))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Agent Relay").font(.system(size: 18, weight: .bold))
                     HStack(spacing: 5) {
-                        Circle().fill(monitor.state.paused ? .orange : accent).frame(width: 6, height: 6)
-                        Text(monitor.state.paused ? "已暂停" : "本机监控中")
+                        Circle().fill(warning || monitor.state.paused ? .orange : accent).frame(
+                            width: 6, height: 6)
+                        Text(monitor.state.paused ? "已暂停" : (warning ? "有异常" : "本机监控中"))
                         if let date = monitor.lastScan { Text(date, style: .time) }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
@@ -73,6 +77,13 @@ struct Panel: View {
             if !monitor.problem.isEmpty {
                 Text(monitor.problem).foregroundStyle(.red)
             }
+            if monitor.diagnosticProblem { Text("诊断日志写入失败").font(.caption).foregroundStyle(.orange) }
+            if monitor.deliveryProblem {
+                Button("代发异常 · 查看记录") {
+                    tab = 1
+                    monitor.acknowledgeDeliveryProblem()
+                }.buttonStyle(.link).foregroundStyle(.orange)
+            }
             Picker("", selection: $tab) {
                 Text("会话").tag(0)
                 Text("记录").tag(1)
@@ -84,6 +95,9 @@ struct Panel: View {
                     sessions
                 } else if tab == 1 {
                     VStack(spacing: 10) { history }
+                        .onAppear {
+                            if monitor.deliveryProblem { monitor.acknowledgeDeliveryProblem() }
+                        }
                 } else {
                     ScrollView { settings.padding(3) }
                 }
@@ -120,8 +134,16 @@ struct Panel: View {
                 }
             }
             ForEach(Client.allCases, id: \.self) { c in
-                if let s = monitor.snapshot.issues[c] {
-                    Text("\(c.rawValue) · \(s)").font(.caption).foregroundStyle(.orange)
+                if let issue = monitor.snapshot.issues[c] {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("\(c.rawValue) · \(issue.message)", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        if let date = monitor.snapshot.verifiedAt[c] {
+                            Text("暂缓代发，显示 \(date.formatted(date: .omitted, time: .standard)) 的缓存 · 将自动重试")
+                        } else {
+                            Text("该来源暂不可用，已暂缓代发 · 将自动重试")
+                        }
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
             }
             let list =
@@ -145,7 +167,8 @@ struct Panel: View {
                             Text(selected.phase.rawValue + " · " + explanation(selected))
                             if selected.phase == .projectCheck {
                                 LabeledContent("工作目录", value: selected.cwd).textSelection(.enabled)
-                                if monitor.state.scheduledAutomatically.contains(selected.ticket),
+                                if monitor.snapshot.issues[selected.client] == nil,
+                                    monitor.state.scheduledAutomatically.contains(selected.ticket),
                                     let reply = monitor.state.reply(for: selected)
                                 {
                                     LabeledContent("代发内容", value: reply)
@@ -192,8 +215,10 @@ struct Panel: View {
             } else if list.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(accent)
-                    Text(monitor.lastScan == nil ? "正在检查会话" : "没有符合条件的会话").font(.headline)
+                    let failed = !monitor.snapshot.issues.isEmpty
+                    Image(systemName: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                        .font(.largeTitle).foregroundStyle(failed ? .orange : accent)
+                    Text(monitor.lastScan == nil ? "正在检查会话" : (failed ? "等待来源恢复" : "没有符合条件的会话")).font(.headline)
                     Text("监控近 3 天的本机会话，按任务状态自动刷新。").foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity)
                 Spacer()
@@ -229,6 +254,7 @@ struct Panel: View {
     }
 
     private func explanation(_ s: Session) -> String {
+        if monitor.snapshot.issues[s.client] != nil { return "缓存 · 等待重新核对" }
         if monitor.state.spent.contains(s.ticket) { return "本轮已尝试发送，请查看记录" }
         if monitor.state.scheduledAutomatically.contains(s.ticket), let reply = monitor.state.reply(for: s) {
             if let check = s.evidence?.check { return "到时同意 " + check.rawValue }
@@ -250,14 +276,16 @@ struct Panel: View {
     }
 
     private func card(_ s: Session) -> some View {
-        let scheduled = monitor.state.scheduledAutomatically.contains(s.ticket)
+        let stale = monitor.snapshot.issues[s.client] != nil
+        let ticket = monitor.state.scheduledAutomatically.contains(s.ticket)
+        let scheduled = ticket && !stale
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(s.client.rawValue).font(.system(size: 11, weight: .semibold))
                 Text(String(s.key.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
                     .secondary)
                 Spacer()
-                if !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
+                if !stale, !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(shortTime(d.timeIntervalSince(context.date)))
                             .font(.caption).monospacedDigit().foregroundStyle(scheduled ? accent : .secondary)
@@ -280,7 +308,7 @@ struct Panel: View {
                 Text(explanation(s)).foregroundStyle(scheduled ? accent : .secondary)
                 Spacer()
                 Button("详情") { expanded = s.event }.buttonStyle(.link)
-                if scheduled {
+                if ticket {
                     Button("跳过本次") {
                         monitor.state.skip(s)
                         monitor.save()
@@ -372,6 +400,10 @@ struct Panel: View {
             Toggle("系统通知", isOn: Binding(get: { monitor.state.notify }, set: monitor.toggleNotifications))
                 .toggleStyle(.switch)
             if !monitor.notificationHint.isEmpty { Text(monitor.notificationHint).foregroundStyle(.orange) }
+            Button("查看诊断日志") {
+                NSWorkspace.shared.activateFileViewerSelecting([monitor.diagnosticsURL])
+            }.disabled(!FileManager.default.fileExists(atPath: monitor.diagnosticsURL.path))
+                .help("首次发生读取异常后可用，不包含会话内容。")
             Divider()
             Text("如何使用").font(.headline)
             Text("所有项目默认处理独立的继续提问、Markdown / JSON 格式选择，以及单项 git status、git diff、git log -1 请求。每轮最多代发一次，可能消耗模型额度。")

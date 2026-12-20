@@ -12,13 +12,17 @@ final class Monitor: ObservableObject {
     @Published var notificationHint = ""
     @Published private(set) var decisions = [Decision]()
     @Published private(set) var journalProblem = false
-    var refreshBadge: ((Int, Bool) -> Void)?
+    @Published private(set) var diagnosticProblem = false
+    @Published private(set) var deliveryProblem = false
+    var refreshBadge: ((MenuBadge) -> Void)?
     private var timer: Timer?
     private let storage = Storage(
         file: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Agent Relay/state.json"))
     private var saved: Data?
+    private lazy var diagnostics = storage.diagnostics
     var journalURL: URL { storage.journal.file }
+    var diagnosticsURL: URL { storage.diagnostics.file }
     private var notificationCenter: UNUserNotificationCenter { .current() }
 
     var visible: [Session] {
@@ -36,6 +40,7 @@ final class Monitor: ObservableObject {
             state.pause()
         }
         loadHistory()
+        badge()
         refresh()
     }
     private func scheduleNextScan() {
@@ -64,8 +69,36 @@ final class Monitor: ObservableObject {
             return false
         }
     }
+    var menuBadge: MenuBadge {
+        let pending = snapshot.sessions.filter {
+            $0.phase.needsAttention && !state.hidden.contains($0.event) && snapshot.issues[$0.client] == nil
+        }
+        var warnings = [String]()
+        if !problem.isEmpty { warnings.append(problem) }
+        for client in Client.allCases {
+            if let issue = snapshot.issues[client] { warnings.append(client.rawValue + " · " + issue.message) }
+        }
+        if journalProblem { warnings.append("代发记录读取失败") }
+        if diagnosticProblem { warnings.append("诊断日志写入失败") }
+        if deliveryProblem { warnings.append("代发异常，请查看记录") }
+        if !notificationHint.isEmpty { warnings.append(notificationHint) }
+        if pending.contains(where: { $0.phase == .failed }) { warnings.append("有会话运行出错") }
+        return MenuBadge(count: pending.count, paused: state.paused, warnings: warnings)
+    }
     func badge() {
-        refreshBadge?(visible.filter { $0.phase.needsAttention }.count, state.paused)
+        refreshBadge?(menuBadge)
+    }
+    func acknowledgeDeliveryProblem() {
+        deliveryProblem = false
+        badge()
+    }
+    private func recordReads(_ snap: Snapshot) {
+        do {
+            try diagnostics.record(snap.reads)
+            diagnosticProblem = false
+        } catch {
+            diagnosticProblem = true
+        }
     }
     func pauseOrResume() {
         if state.paused {
@@ -93,9 +126,12 @@ final class Monitor: ObservableObject {
             let knownIssues = Set(snapshot.issues.keys)
             let snap = await Task.detached(priority: .utility) { Reader().scan(knownIssues: knownIssues) }.value
             guard !state.paused else { return }
-            snapshot = snap
             let now = Date()
+            if journalProblem { loadHistory() }
+            recordReads(snap)
+            snapshot = snap.forDisplay(previous: snapshot, now: now)
             lastScan = now
+            // Never schedule work from display-only cached rows.
             let changes = state.process(snap, now: now)
             guard save() else { return }
             if !changes.alerts.isEmpty {
@@ -106,8 +142,10 @@ final class Monitor: ObservableObject {
                 guard state.scheduledAutomatically.contains(session.ticket) else { continue }
                 let fresh = await Task.detached(priority: .utility) { Reader().recheck(session) }.value
                 guard !state.paused, problem.isEmpty else { return }
+                recordReads(fresh)
                 if let issue = fresh.issues[session.client] {
                     snapshot.issues[session.client] = issue
+                    badge()
                     continue
                 }
                 guard let command = Delivery(session, policy: state),
@@ -125,9 +163,13 @@ final class Monitor: ObservableObject {
                 Task {
                     let result = await Task.detached(priority: .utility) { command.run() }.value
                     decision.finishedAt = Date()
-                    decision.result = result
+                    decision.result = result.message
                     guard logDecision(decision) else { return }
-                    notify(session.client.rawValue + " · 续跑结果", result)
+                    if !result.succeeded {
+                        deliveryProblem = true
+                        badge()
+                    }
+                    notify(session.client.rawValue + " · 续跑结果", result.message)
                 }
             }
         }
@@ -154,6 +196,7 @@ final class Monitor: ObservableObject {
                 decision.result == nil
                 ? "无法写入代发记录，未发送。已暂停。"
                 : "结果保存失败，已暂停。请在原会话核实。"
+            badge()
             notify("记录异常", problem)
             return false
         }

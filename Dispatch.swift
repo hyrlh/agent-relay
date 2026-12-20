@@ -29,7 +29,7 @@ struct Delivery {
         }
     }
 
-    func run() -> String {
+    func run() -> (message: String, succeeded: Bool) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = arguments
@@ -41,18 +41,18 @@ struct Delivery {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         task.environment = env
-        do { try task.run() } catch { return "客户端无法启动，未重试" }
+        do { try task.run() } catch { return ("客户端无法启动，未重试", false) }
         let cutoff = ProcessInfo.processInfo.systemUptime + (client == .codex ? 45 : 600)
         while task.isRunning {
             if ProcessInfo.processInfo.systemUptime > cutoff {
                 task.terminate()
-                return "调用超时，请在客户端核实，未重试"
+                return ("调用超时，请在客户端核实，未重试", false)
             }
             Thread.sleep(forTimeInterval: 0.3)
         }
         guard task.terminationReason == .exit, task.terminationStatus == 0 else {
-            return "调用未成功，请核对会话或会话锁，未重试"
+            return ("调用未成功，请核对会话或会话锁，未重试", false)
         }
-        return client == .codex ? "已入队，是否恢复请在 Codex 核对" : "DSH 只读调用已结束，请核对结果"
+        return (client == .codex ? "已入队，是否恢复请在 Codex 核对" : "DSH 只读调用已结束，请核对结果", true)
     }
 }

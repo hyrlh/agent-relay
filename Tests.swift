@@ -78,7 +78,8 @@ enum RelayTests {
         check(base.minutes == 60, "defaults")
         check(base.deadlines[ready.event] == deadline, "wait begins at prompt")
         var outage = base
-        let unavailable = Snapshot(issues: [.codex: "unavailable"])
+        let busyIssue = ReadFailure(store: .state, reason: .busy, code: Int(SQLITE_BUSY))
+        let unavailable = Snapshot(issues: [.codex: busyIssue])
         check(outage.process(unavailable, now: deadline).eligible.isEmpty, "no reply while source is unavailable")
         check(
             outage.scheduledAutomatically.contains(ready.ticket) && outage.deadlines[ready.event] == deadline,
@@ -88,7 +89,7 @@ enum RelayTests {
         check(outage.claim(ready, current: snapshot, now: deadline), "recover a deferred verification once")
         check(!outage.claim(ready, current: snapshot, now: deadline), "no repeat after recovery")
         var recovered = base
-        let cached = Snapshot(sessions: [ready], issues: [.codex: "unavailable"])
+        let cached = Snapshot(sessions: [ready], issues: [.codex: busyIssue])
         let duringFailure = recovered.process(cached, now: deadline)
         check(duringFailure.alerts.isEmpty && duringFailure.eligible.isEmpty, "do not trust a cached row")
         _ = recovered.process(Snapshot(sessions: [running]), now: deadline)
@@ -112,6 +113,70 @@ enum RelayTests {
         check(base.process(snapshot, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "59:59")
         check(base.process(snapshot, now: deadline).eligible.count == 1, "60:00")
         let storage = Storage(file: folder.appendingPathComponent("state.json"))
+        let view = snapshot.forDisplay(previous: Snapshot(), now: start)
+        let stale = unavailable.forDisplay(previous: view, now: deadline)
+        let stillStale = unavailable.forDisplay(previous: stale, now: deadline.addingTimeInterval(15))
+        check(
+            stillStale.sessions.map(\.id) == [ready.id] && stillStale.verifiedAt[.codex] == start,
+            "keep last good display without moving its timestamp")
+        let freshEmpty = Snapshot().forDisplay(previous: stale, now: deadline)
+        check(freshEmpty.sessions.isEmpty && freshEmpty.issues.isEmpty, "confirmed disappearance clears cache")
+        var noCachedSends = base
+        check(
+            noCachedSends.process(stale, now: deadline).eligible.isEmpty
+                && !noCachedSends.claim(ready, current: stale, now: deadline), "no stale delivery")
+        let monitor = Monitor()
+        monitor.snapshot = view
+        check(
+            monitor.menuBadge.symbol == "timer.circle.fill" && monitor.menuBadge.title == " 1",
+            "normal pending indicator")
+        monitor.snapshot = stale
+        check(
+            monitor.menuBadge.symbol == "exclamationmark.triangle.fill" && monitor.menuBadge.title.isEmpty
+                && monitor.menuBadge.tooltip.contains("Codex") && monitor.menuBadge.tooltip.contains("数据库正忙"),
+            "visible source warning instead of a stale task count")
+        check(
+            NSImage(systemSymbolName: monitor.menuBadge.symbol, accessibilityDescription: nil) != nil,
+            "status symbol exists on this Mac")
+        monitor.snapshot = freshEmpty
+        check(!monitor.menuBadge.warning && monitor.menuBadge.symbol == "timer", "clear warning on recovery")
+        monitor.snapshot = Snapshot(sessions: [fixture(.failed)])
+        check(monitor.menuBadge.warning, "failed task has warning")
+        monitor.state.pause()
+        monitor.snapshot = freshEmpty
+        check(monitor.menuBadge.symbol == "pause.circle", "manual pause is not a fault")
+        monitor.problem = "状态保存失败"
+        check(
+            monitor.menuBadge.warning && monitor.menuBadge.tooltip.contains("状态保存失败"),
+            "storage fault takes priority over pause")
+        var diagnostics = storage.diagnostics
+        let failedRead = ReadSample(client: .codex, failure: busyIssue, at: start)
+        let recoveredRead = ReadSample(client: .codex, failure: nil, at: deadline)
+        try diagnostics.record([recoveredRead, failedRead, failedRead, recoveredRead, recoveredRead])
+        let diagnosticText = try String(contentsOf: diagnostics.file, encoding: .utf8)
+        let diagnosticRows = diagnosticText.split(separator: "\n")
+        check(
+            diagnosticRows.count == 2 && diagnosticRows[0].contains("failed")
+                && diagnosticRows[1].contains("recovered"), "one entry per failure and recovery transition")
+        check(
+            diagnosticText.contains("state_5.sqlite") && !diagnosticText.contains(uuid)
+                && !diagnosticText.contains(folder.path) && !diagnosticText.contains(ready.title),
+            "diagnostics never include private session data")
+        let permissions = try FileManager.default.attributesOfItem(atPath: diagnostics.file.path)
+        check(
+            permissions[.posixPermissions] as? Int == 0o600
+                && !FileManager.default.fileExists(atPath: storage.journal.file.path),
+            "private diagnostics separate from delivery records")
+        let lateDirectory = folder.appendingPathComponent("log-recovery")
+        var deferredLog = DiagnosticLog(file: lateDirectory.appendingPathComponent("events.jsonl"))
+        do {
+            try deferredLog.record([failedRead])
+            check(false, "cannot write to an absent diagnostic directory")
+        } catch {}
+        try FileManager.default.createDirectory(at: lateDirectory, withIntermediateDirectories: false)
+        try deferredLog.record([recoveredRead])
+        let replayed = try String(contentsOf: deferredLog.file, encoding: .utf8)
+        check(replayed == diagnosticText, "retain failure and recovery during a temporary diagnostic write error")
         // Older versions persisted manual and automatic reservations together.
         var legacyManual = try JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as! [String: Any]
         legacyManual["armed"] = [ready.ticket]
@@ -145,7 +210,7 @@ enum RelayTests {
         check(!r.claim(ready, current: Snapshot(sessions: [fixture(.ready, "two")]), now: deadline), "new turn")
         r = schedule()
         check(
-            !r.claim(ready, current: Snapshot(sessions: [ready], issues: [.codex: "busy"]), now: deadline),
+            !r.claim(ready, current: Snapshot(sessions: [ready], issues: [.codex: busyIssue]), now: deadline),
             "unreadable state")
         r = schedule()
         _ = r.process(Snapshot(sessions: [fixture(.running, "two")]), now: start)
@@ -201,7 +266,7 @@ enum RelayTests {
             multi.scheduledAutomatically == [request.ticket, other.ticket],
             "all eligible clients scheduled without manual setup")
         var interruptedRead = multi
-        let onlyDSH = Snapshot(sessions: [other], issues: [.codex: "busy"])
+        let onlyDSH = Snapshot(sessions: [other], issues: [.codex: busyIssue])
         let whenDue = asked.addingTimeInterval(3600)
         let partial = interruptedRead.process(onlyDSH, now: whenDue)
         check(partial.eligible.map(\.ticket) == [other.ticket], "one failure cannot block the healthy source")
@@ -357,6 +422,10 @@ enum RelayTests {
             var db: OpaquePointer?
             defer { sqlite3_close(db) }
             precondition(sqlite3_open(reader.codex.appendingPathComponent(file).path, &db) == SQLITE_OK)
+            // Keep the isolated writer's close policy consistent across macOS versions:
+            // switching out of WAL mode can otherwise leave an orphaned -shm file.
+            var persist: Int32 = 0
+            precondition(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist) == SQLITE_OK)
             precondition(sqlite3_exec(db, text, nil, nil, nil) == SQLITE_OK)
         }
         sql(
@@ -433,6 +502,9 @@ enum RelayTests {
             check(
                 repeated.issues[.codex] != nil && repeated.sessions.map(\.key) == [id],
                 "persistent Codex issue does not discard healthy DSH sessions")
+            check(
+                repeated.issues[.codex]?.reason == .busy && repeated.issues[.codex]?.store == .state,
+                "lock contention identifies the affected database")
             let scan = Process()
             scan.executableURL = URL(fileURLWithPath: executable)
             scan.arguments = ["--scan"]
@@ -451,6 +523,102 @@ enum RelayTests {
             check(waitingToRetry, "scan does not return a failure after the first busy timeout")
             let restored = reader.scan(at: start, knownIssues: [.codex])
             check(restored.issues.isEmpty && restored.sessions.count == 2, "successful read clears source warning")
+        }
+        // Close the last writer normally, without deleting or modifying any WAL files.
+        // The installed app must still read a clean checkpoint via its production --scan entry point.
+        if let executable = ProcessInfo.processInfo.environment["AGENT_RELAY_TEST_BIN"] {
+            let files = ["state_5.sqlite", "thread_history_1.sqlite", "queue_1.sqlite"]
+            let wall = Int(Date().timeIntervalSince1970)
+            sql(files[0], "UPDATE threads SET updated_at=\(wall);")
+            sql(files[1], "UPDATE thread_turns SET completed_at=\(wall);")
+            for name in files {
+                sql(name, "PRAGMA journal_mode=WAL;")
+                let url = reader.codex.appendingPathComponent(name)
+                let before = try Data(contentsOf: url)
+                check(before[18] == 2 && before[19] == 2, "writer switched to WAL")
+                check(!FileManager.default.fileExists(atPath: url.path + "-wal"), "last writer closed cleanly")
+                let scan = Process()
+                scan.executableURL = URL(fileURLWithPath: executable)
+                scan.arguments = ["--scan"]
+                scan.environment = ["HOME": folder.path, "CFFIXED_USER_HOME": folder.path]
+                let output = Pipe()
+                scan.standardOutput = output
+                try scan.run()
+                scan.waitUntilExit()
+                let report = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                check(
+                    scan.terminationStatus == 0 && report.contains("Codex OK 1 ") && report.contains("DSH OK"),
+                    "clean closed WAL must remain readable: \(name)")
+                let after = try Data(contentsOf: url)
+                check(
+                    before == after
+                        && ["-wal", "-shm", "-journal"].allSatisfy {
+                            !FileManager.default.fileExists(atPath: url.path + $0)
+                        }, "no original database or sidecar modifications")
+                sql(name, "PRAGMA journal_mode=DELETE;")
+            }
+            sql(files[0], "UPDATE threads SET updated_at=1800000000;")
+            sql(files[1], "UPDATE thread_turns SET completed_at=1800000000;")
+        }
+        let databases = ["state_5.sqlite", "thread_history_1.sqlite", "queue_1.sqlite"]
+        for file in databases {
+            sql(file, "PRAGMA journal_mode=WAL; SELECT count(*) FROM sqlite_master;")
+            check(
+                ["-wal", "-shm"].allSatisfy {
+                    !FileManager.default.fileExists(atPath: reader.codex.appendingPathComponent(file + $0).path)
+                }, "all WAL writers closed without sidecars")
+        }
+        let offline = reader.recheck(codex, at: start)
+        check(
+            offline.issues.isEmpty && offline.sessions.first?.event == codex.event,
+            "preflight works with all three clean checkpoints")
+        do {
+            let prior = try DB(.queue, in: reader.codex)
+            var writer: OpaquePointer?
+            check(
+                sqlite3_open(reader.codex.appendingPathComponent("queue_1.sqlite").path, &writer) == SQLITE_OK,
+                "reopen the queue while reading a checkpoint")
+            defer { sqlite3_close(writer) }
+            check(
+                sqlite3_exec(writer, "INSERT INTO queued_items VALUES('\(uuid)');", nil, nil, nil) == SQLITE_OK,
+                "real queued input in live WAL")
+            do {
+                try prior.validate()
+                check(false, "reject the previous checkpoint after a writer appears")
+            } catch let issue as ReadFailure {
+                check(issue.reason == .changing, "checkpoint invalidated by writer")
+            }
+            let queued = reader.recheck(codex, at: start)
+            check(queued.issues.isEmpty && queued.sessions.isEmpty, "never ignore user input in an active WAL")
+        }
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        for file in databases { sql(file, "PRAGMA journal_mode=DELETE;") }
+        let isolatedReader = Reader(home: folder.appendingPathComponent("absent"))
+        let missingSources = isolatedReader.scan(at: start, knownIssues: Set(Client.allCases))
+        check(
+            missingSources.issues[.codex]?.reason == .missing && missingSources.issues[.dsh]?.reason == .missing,
+            "missing stores are not WAL recovery cases")
+        check(ReadFailure.file(.history, EACCES).reason == .permission, "permission error classification")
+        let replaced = folder.appendingPathComponent("replacement")
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
+        let source = reader.codex.appendingPathComponent("state_5.sqlite")
+        let destination = replaced.appendingPathComponent("state_5.sqlite")
+        try FileManager.default.copyItem(at: source, to: destination)
+        let oldDB = try DB(.state, in: replaced)
+        try FileManager.default.moveItem(at: destination, to: replaced.appendingPathComponent("old.sqlite"))
+        try FileManager.default.copyItem(at: source, to: destination)
+        do {
+            try oldDB.validate()
+            check(false, "replacement at the same path is not the original database")
+        } catch let issue as ReadFailure {
+            check(issue.reason == .changing, "detect database replacement even when contents match")
+        }
+        let incompatible = try DB(.state, in: reader.codex)
+        do {
+            _ = try incompatible.rows("SELECT non_existent_column FROM threads")
+            check(false, "invalid schema must not be accepted")
+        } catch let issue as ReadFailure {
+            check(issue.reason == .schema && issue.store == .state, "distinguish schema errors")
         }
         let name = String(repeating: "多任务长标题", count: 11)
         let payload: [String: Any] = [

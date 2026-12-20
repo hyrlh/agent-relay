@@ -1,47 +1,7 @@
 import Foundation
-import SQLite3
 
 private typealias Object = [String: Any]
 private let fm = FileManager.default
-
-// Query only the latest turn and only the fields needed by the local monitor.
-private final class DB {
-    enum Issue: Error { case read }
-    private var db: OpaquePointer?
-    init(_ file: URL) throws {
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            sqlite3_close(db)
-            db = nil
-            throw Issue.read
-        }
-        sqlite3_busy_timeout(db, 400)
-    }
-    deinit { sqlite3_close(db) }
-
-    func rows(_ sql: String, _ args: [String] = []) throws -> [[String]] {
-        var st: OpaquePointer?
-        defer { sqlite3_finalize(st) }
-        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { throw Issue.read }
-        for (n, a) in args.enumerated() {
-            guard
-                sqlite3_bind_text(st, Int32(n + 1), a, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-                    == SQLITE_OK
-            else { throw Issue.read }
-        }
-        var result = [[String]]()
-        while true {
-            switch sqlite3_step(st) {
-            case SQLITE_ROW:
-                result.append(
-                    (0..<sqlite3_column_count(st)).map { index in
-                        sqlite3_column_text(st, index).map { String(cString: $0) } ?? ""
-                    })
-            case SQLITE_DONE: return result
-            default: throw Issue.read
-            }
-        }
-    }
-}
 
 struct Reader {
     var home = fm.homeDirectoryForCurrentUser
@@ -77,11 +37,9 @@ struct Reader {
                     result.counts[client] = list.count
                     result.sessions += list
                 } catch {
-                    result.issues[client] =
-                        target == nil
-                        ? "连续读取失败，已暂缓该来源的代发，将自动重试"
-                        : "会话复查连续失败，已暂缓本次代发"
+                    result.issues[client] = (error as? ReadFailure) ?? ReadFailure.dsh(error)
                 }
+                result.reads.append(ReadSample(client: client, failure: result.issues[client], at: Date()))
             }
             pending = pending.filter { result.issues[$0] != nil && !knownIssues.contains($0) }
             if pending.isEmpty { break }
@@ -91,9 +49,9 @@ struct Reader {
 
     private func readCodex(since: Date, now: Date, key: String?) throws -> [Session] {
         if let key, !Signal.uuid(key) { return [] }
-        let state = try DB(codex.appendingPathComponent("state_5.sqlite"))
-        let hist = try DB(codex.appendingPathComponent("thread_history_1.sqlite"))
-        let queue = try DB(codex.appendingPathComponent("queue_1.sqlite"))
+        let state = try DB(.state, in: codex)
+        let hist = try DB(.history, in: codex)
+        let queue = try DB(.queue, in: codex)
         let hasParent = try state.rows("PRAGMA table_info(threads)").contains {
             $0[1] == "attached_thread_parent_id"
         }
@@ -180,6 +138,10 @@ struct Reader {
                     revision: t[4] + "/" + (last?[4] ?? "") + "/" + t[3], hasDistinctInput: distinctInput,
                     evidence: evidence))
         }
+        // An offline snapshot must still describe the same checkpoint at the end of all queries.
+        try state.validate()
+        try hist.validate()
+        try queue.validate()
         return result
     }
 
