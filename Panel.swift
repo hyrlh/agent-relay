@@ -180,7 +180,7 @@ struct Panel: View {
                                 monitor.state.scheduledAutomatically.contains(selected.ticket),
                                 let reply = monitor.state.reply(for: selected)
                             {
-                                LabeledContent("代发内容", value: reply)
+                                LabeledContent(selected.hasCodexCard ? "桌面操作" : "代发内容", value: reply)
                                 if let chat = selected.evidence?.chat {
                                     Text(chat.reason).font(.caption).foregroundStyle(.secondary)
                                 }
@@ -271,8 +271,15 @@ struct Panel: View {
 
     private func explanation(_ s: Session) -> String {
         if monitor.snapshot.issues[s.client] != nil { return "缓存 · 等待重新核对" }
-        if monitor.state.spent.contains(s.ticket) { return "本轮已尝试发送，请查看记录" }
+        if monitor.state.spent.contains(s.ticket) {
+            return s.hasCodexCard ? "本题已尝试处理，请查看记录" : "本轮已尝试发送，请查看记录"
+        }
         if monitor.state.scheduledAutomatically.contains(s.ticket), let reply = monitor.state.reply(for: s) {
+            if let wait = monitor.desktopWait[s.ticket] { return wait }
+            if s.hasCodexCard {
+                if !DesktopAccess.trusted { return "需要辅助功能权限" }
+                return "桌面 · " + reply
+            }
             if let check = s.evidence?.check { return "到时同意 " + check.rawValue }
             if s.evidence?.questionCount ?? 0 > 1 { return "到时逐题回复" }
             return "到时发送「\(reply)」"
@@ -305,7 +312,9 @@ struct Panel: View {
                 Text(String(s.key.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
                     .secondary)
                 Spacer()
-                if scheduled, let d = monitor.state.deadlines[s.event] {
+                if scheduled, monitor.desktopWait[s.ticket] != nil {
+                    Text("等待复查").font(.caption).foregroundStyle(.orange)
+                } else if scheduled, let d = monitor.state.deadlines[s.event] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(shortTime(d.timeIntervalSince(context.date)))
                             .font(.caption).monospacedDigit().foregroundStyle(accent)
@@ -390,8 +399,11 @@ struct Panel: View {
                         Spacer()
                         Text(row.at.formatted(date: .abbreviated, time: .standard))
                     }.font(.caption).foregroundStyle(.secondary)
-                    Text("发送「\(row.action)」 · \(row.trigger)").font(.headline)
-                    Text(row.result ?? "等待客户端结果或结果未记录，请在原会话核实").foregroundStyle(.secondary)
+                    Text(
+                        row.trigger == "桌面单选" ? "桌面单选 · \(row.action)" : "发送「\(row.action)」 · \(row.trigger)"
+                    ).font(.headline)
+                    Text(row.result ?? (row.trigger == "桌面单选" ? "等待核对同轮回执，请勿重复提交" : "等待客户端结果或结果未记录，请在原会话核实"))
+                        .foregroundStyle(.secondary)
                     Divider()
                 }
             }
@@ -421,6 +433,18 @@ struct Panel: View {
                 ForEach([1, 5, 15, 30, 60, 90, 120, 240], id: \.self) { Text("\($0) 分钟").tag($0) }
             }
             Text("新计时生效，已有倒计时不会被重置。").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text(DesktopAccess.trusted ? "Codex 桌面单选 · 辅助功能已开启" : "桌面单选需要辅助功能权限")
+                Spacer()
+                Button("打开系统设置") {
+                    if let url = URL(
+                        string:
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }.font(.caption)
             Toggle("系统通知", isOn: Binding(get: { monitor.state.notify }, set: monitor.toggleNotifications))
                 .toggleStyle(.switch)
             if !monitor.notificationHint.isEmpty { Text(monitor.notificationHint).foregroundStyle(.orange) }
@@ -430,8 +454,8 @@ struct Panel: View {
                 .help("首次发生读取异常后可用，不包含会话内容。")
             Divider()
             Text("如何使用").font(.headline)
-            Text("普通选择题优先选推荐或默认项，否则选首个可用项。无选项的提问和确认空闲的停滞会话发送「继续」。保留格式选择和三项 Git 只读回复。")
-            Text("只有显示倒计时的会话才会代发聊天消息。权限审批、敏感请求和错误仅提醒。每轮最多代发一次，可能消耗模型额度。暂停会取消计划，中断的会话会忽略。")
+            Text("Codex 前台单选题按推荐、默认或首项选择，再核对同轮答案。看不到卡片时等待复查，不排队发送序号。每道题只尝试一次。")
+            Text("普通文字提问仍可回复「继续」。审批、敏感输入及不支持的卡片仅提醒。代发可能消耗模型额度。暂停会取消计划。")
                 .foregroundStyle(.secondary)
             Button("显示已忽略的状态") {
                 monitor.state.hidden.removeAll()

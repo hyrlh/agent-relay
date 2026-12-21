@@ -67,7 +67,8 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 b.image = icon
             }
             b.title = badge.title
-            b.toolTip = badge.tooltip
+            b.toolTip = badge.tooltip + (DesktopAccess.trusted ? "\n桌面单选：辅助功能已开启" : "\n桌面单选：需要辅助功能权限")
+            b.setAccessibilityHelp(b.toolTip)
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake),
@@ -152,9 +153,13 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         snap.sessions[2].evidence = Evidence(
             reason: "完整匹配单项 Git 只读请求「git status」。", askedAt: date.addingTimeInterval(-484),
             requestKey: "demo-git", check: .status)
-        snap.sessions[3].evidence = Evidence(
-            reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1,
-            requestKey: "demo-choice", chat: ChatReply.text("亮色还是暗色（推荐）？"))
+        let sample: [(offset: Int, element: Any)] = [(0, ["title": "请选择图标配色", "options": ["亮色", "暗色（推荐）"]])]
+        if let reply = ChatReply.structured(sample) {
+            snap.sessions[3].evidence = Evidence(
+                reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1,
+                requestKey: "demo-choice", chat: reply,
+                desktop: DesktopQuestion(item: "preview", ordinal: "1", pending: sample, reply: reply))
+        }
         snap.sessions[4].evidence = Evidence(
             reason: "末轮文字正在等待答复。", askedAt: date.addingTimeInterval(-360),
             requestKey: "demo-question", chat: .resume)

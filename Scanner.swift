@@ -5,12 +5,27 @@ private let fm = FileManager.default
 
 struct Reader {
     var home = fm.homeDirectoryForCurrentUser
+    // Only the explicitly scoped, isolated acceptance run can read an agent-created test thread.
+    var acceptanceThread: String? = nil
+    var acceptanceFilter: (@Sendable (Session) -> Bool)? = nil
     var codex: URL { home.appendingPathComponent(".codex") }
     var dsh: URL { home.appendingPathComponent(".dsh/storages/session_projcache/sessions") }
     let days: Double = 3
 
     func scan(at now: Date? = nil, knownIssues: Set<Client> = []) -> Snapshot {
-        read(target: nil, at: now, knownIssues: knownIssues)
+        if let key = acceptanceThread {
+            let only = Session(
+                client: .codex, key: key, turn: "", title: "", phase: .running, changed: Date(), cwd: "",
+                revision: "")
+            let snapshot = recheck(only, at: now)
+            // A test monitor must never fall back to a live account scan or the ordinary CLI.
+            var scoped = snapshot
+            scoped.sessions = scoped.sessions.filter {
+                $0.key == key && $0.evidence?.desktop != nil && acceptanceFilter?($0) == true
+            }
+            return scoped
+        }
+        return read(target: nil, at: now, knownIssues: knownIssues)
     }
 
     func recheck(_ session: Session, at now: Date? = nil) -> Snapshot {
@@ -57,12 +72,13 @@ struct Reader {
         }
         let parentColumn = hasParent ? "attached_thread_parent_id" : "NULL"
         let filter = key == nil ? "ORDER BY updated_at DESC LIMIT 100" : "AND id=? LIMIT 1"
+        let source = key != nil && key == acceptanceThread ? "agent_created_thread" : "user"
         var arguments = [String(Int(since.timeIntervalSince1970))]
         if let key { arguments.append(key) }
         let list = try state.rows(
             """
             SELECT id,cwd,name,\(parentColumn) FROM threads
-            WHERE archived=0 AND thread_source='user' AND updated_at>=? \(filter)
+            WHERE archived=0 AND thread_source='\(source)' AND updated_at>=? \(filter)
             """, arguments)
         var result = [Session]()
         for s in list where Signal.uuid(s[0]) {
@@ -259,6 +275,12 @@ struct Reader {
             inputAt: timestamp(later[1], now: now), questionCount: questions.count,
             laterTools: Int(later[2]) ?? 0, superseded: superseded, check: superseded ? nil : check,
             chat: chat)
+        if !questions.isEmpty, let chat {
+            info.desktop = DesktopQuestion(item: row[0], ordinal: row[1], pending: pending, reply: chat)
+            if info.desktop == nil {
+                info.reason = "这张卡片不是可唯一定位的普通单选题；不发送排队文字。"
+            }
+        }
         info.identify(row[0] + "/" + row[1] + "/" + row[5] + (chat == nil ? "" : "/" + row[4]))
         return (phase, info)
     }

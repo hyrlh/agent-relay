@@ -43,6 +43,16 @@ enum RelayTests {
     }
 
     static func main() throws {
+        if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--accept-desktop" {
+            do {
+                if try !DesktopChecks.accept(thread: CommandLine.arguments[2]) { exit(1) }
+                print("PASS: Desktop answered two choices in the original turn without queueing.")
+            } catch {
+                print("Unable to complete the isolated Desktop acceptance run.")
+                exit(2)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--desktop-test-window") {
             NSApplication.shared.setActivationPolicy(.accessory)
             DesktopTestWindow().run()
@@ -100,6 +110,8 @@ enum RelayTests {
             "changed question text must be reviewed")
         check(receipt.match("example: " + exact) == .absent, "quoted example is not a receipt")
         check(receipt.match(String(exact.dropLast())) == .absent, "truncated receipt")
+        check(
+            !Signal.distinctInput(exact), "a Desktop receipt does not authorize another generated chat turn")
         let deadline = start.addingTimeInterval(3600)
         let uuid = UUID().uuidString
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("relay-tests-" + uuid)
@@ -1150,7 +1162,7 @@ enum RelayTests {
             check(Delivery(rejected, policy: rules) == nil, "no DSH stale, uncertain, busy or composite reply")
         }
         // Exercise the actual scanner, persisted countdown, preflight and CLI arguments, not a live client.
-        func chat(_ body: [String: Any], open: Bool = false) throws -> Session {
+        func chat(_ body: [String: Any], open: Bool = false, item: String = "ask") throws -> Session {
             let json = String(
                 decoding: try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]),
                 as: UTF8.self
@@ -1161,8 +1173,8 @@ enum RelayTests {
                 DELETE FROM thread_items WHERE turn_id='chat';
                 DELETE FROM thread_turns WHERE turn_id='chat';
                 INSERT INTO thread_turns VALUES('\(uuid)','chat','\(open ? "inProgress" : "completed")',
-                  1799999999,\(open ? "NULL" : "1800000000"),'ask',30);
-                INSERT INTO thread_items VALUES('\(uuid)','chat','ask','agentMessage','\(json)',
+                  1799999999,\(open ? "NULL" : "1800000000"),'\(item)',30);
+                INSERT INTO thread_items VALUES('\(uuid)','chat','\(item)','agentMessage','\(json)',
                   31,1800000000000,1800000000000,31);
                 """)
             return latest()
@@ -1261,7 +1273,31 @@ enum RelayTests {
         preferences = try storage.read()
         check(preferences.process(original, now: deadline).eligible.count == 1, "due after restart")
         let selected = Delivery(preferred, policy: preferences)!
-        check(selected.arguments.last == "选择第 2 项", "use a recommended option even when it is not first")
+        check(selected.reply == "选择第 2 项", "use a recommended option even when it is not first")
+        check(selected.arguments.isEmpty, "a Codex card must never enqueue an ordinal for the next turn")
+        check(selected.path.isEmpty && !selected.run().succeeded, "structured input cannot launch a CLI")
+        check(
+            preferred.evidence?.desktop?.choice == 1 && preferred.evidence?.desktop?.item == "ask",
+            "bind the selected radio to the original message")
+        var legacyCard = preferences
+        legacyCard.desktopFrom = nil
+        legacyCard.autoTickets = [preferred.id + "/" + preferred.turn]
+        legacyCard.seen = []
+        check(
+            legacyCard.process(original, now: deadline).eligible.isEmpty
+                && legacyCard.scheduledAutomatically.isEmpty,
+            "do not replay pre-upgrade card countdowns")
+        var activeCard = preferences
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','independent','commandExecution',
+                '{"status":"completed"}',32,1800000003000,1800000004000,32);
+            """)
+        check(
+            activeCard.claim(preferred, current: reader.recheck(preferred, at: deadline), now: deadline),
+            "unrelated background command cannot cancel an identical card")
+        sql(historyFile, "DELETE FROM thread_items WHERE turn_id='chat' AND item_id='independent';")
         let audit = Decision(preferred, delivery: selected, deadline: deadline, now: deadline)
         sql(
             "queue_1.sqlite",
@@ -1342,6 +1378,22 @@ enum RelayTests {
         sql("queue_1.sqlite", "DELETE FROM queued_items;")
         let changedOptions = try card(["新选项", "private-option（推荐）"])
         check(
+            changedOptions.ticket == preferred.ticket && changedOptions.event != preferred.event,
+            "changing an option requires a fresh preflight but cannot send twice for one item")
+        var afterRestart = try JSONDecoder().decode(RelayState.self, from: JSONEncoder().encode(sent))
+        _ = afterRestart.process(Snapshot(sessions: [changedOptions]), now: deadline)
+        check(afterRestart.scheduledAutomatically.isEmpty, "do not replay an answered card after restart")
+        let independentQuestion = try chat(
+            ["questions": [["title": "同一轮的下一道题？", "options": ["一", "二"]]]],
+            open: true, item: "separate")
+        check(independentQuestion.ticket != preferred.ticket, "deduplicate by question instead of whole turn")
+        let another = Snapshot(sessions: [independentQuestion])
+        _ = sent.process(another, now: start)
+        check(
+            sent.process(another, now: deadline).eligible.map(\.ticket) == [independentQuestion.ticket],
+            "another question in the same turn can be answered")
+        _ = try card(["新选项", "private-option（推荐）"])
+        check(
             changedOptions.event != preferred.event
                 && !preferences.claim(
                     preferred, current: reader.recheck(preferred, at: deadline), now: deadline),
@@ -1366,6 +1418,17 @@ enum RelayTests {
             ["title": "还有什么要求？", "options": NSNull()],
         ]
         let batched = try chat(["questions": group], open: true)
+        check(
+            countdown(batched).scheduledAutomatically.isEmpty
+                && Delivery(batched, policy: countdown(batched))?.arguments.isEmpty == true,
+            "simultaneous mixed input is never silently downgraded to a CLI message")
+        let multipleCard = try chat(
+            ["questions": [["title": "选择多个", "options": ["一", "二"], "multiSelect": true]]], open: true)
+        check(
+            countdown(multipleCard).scheduledAutomatically.isEmpty, "multiple selection requires manual input"
+        )
+        let duplicate = try card(["相同", "相同"])
+        check(countdown(duplicate).scheduledAutomatically.isEmpty, "ambiguous labels require manual input")
         check(answer(batched) == "第 2 题：选择第 2 项；第 3 题：继续", "preserve numbering of unresolved questions")
         check(!Signal.distinctInput(answer(batched)), "multi-question delivery is also an automatic input")
         check(

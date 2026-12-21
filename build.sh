@@ -7,7 +7,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$out/AppIcon.iconset" "$app/Contents/Resources"
 xcrun swift Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-core=(Relay.swift ChatReply.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift)
+core=(Relay.swift ChatReply.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift DesktopReceipt.swift DesktopAccess.swift)
 xcrun swiftc -parse-as-library "${core[@]}" Panel.swift Application.swift -o "$mac/AgentRelay"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Agent Relay</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.9.1</string>
-<key>CFBundleVersion</key><string>15</string>
+<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleVersion</key><string>16</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -27,7 +27,7 @@ PLIST
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
 if [[ -f Tests.swift ]]; then
-    xcrun swiftc -parse-as-library "${core[@]}" DesktopReceipt.swift DesktopAccess.swift DesktopChecks.swift Tests.swift -o "$out/RelayTests"
+    xcrun swiftc -parse-as-library "${core[@]}" DesktopChecks.swift Tests.swift -o "$out/RelayTests"
     AGENT_RELAY_TEST_BIN="$mac/AgentRelay" "$out/RelayTests"
 fi
 echo "$app"

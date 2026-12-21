@@ -1,9 +1,97 @@
 import AppKit
 import ApplicationServices
 
-// Explicit, read-only acceptance check for a real delivery. Report only aggregate diagnostic data.
+// Only the explicit --accept-desktop mode can interact with a dedicated Desktop test thread.
 enum DesktopChecks {
     static let demo = DesktopAccess.Choice(title: "Relay 验收：请选择展示方式", labels: ["表格", "列表（推荐）"])
+    static let three = DesktopAccess.Choice(
+        title: "Relay 验收：请选择统计粒度", labels: ["按项目和版本", "按项目", "按项目、版本和系统"])
+
+    @MainActor
+    static func accept(thread: String) throws -> Bool {
+        guard Signal.uuid(thread), DesktopAccess.trusted else { return false }
+        let reader = Reader(
+            acceptanceThread: thread,
+            acceptanceFilter: { session in
+                guard session.title.hasPrefix("Relay 桌面验收 "), let question = session.evidence?.desktop else {
+                    return false
+                }
+                return [demo, three].contains { question.title == $0.title && question.labels == $0.labels }
+            })
+        let db = try DB(.state, in: reader.codex)
+        guard
+            try db.rows(
+                "SELECT 1 FROM threads WHERE id=? AND archived=0 AND thread_source='agent_created_thread' AND name LIKE 'Relay 桌面验收 %'",
+                [thread]
+            ).count == 1
+        else { return false }
+        try db.validate()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "relay-accept-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let disk = Storage(
+            file: home.appendingPathComponent("Library/Application Support/Agent Relay/state.json"))
+        var initial = RelayState()
+        initial.minutes = 1
+        try disk.save(initial)
+        let monitor = Monitor(reader: reader, storage: disk)
+        monitor.start()
+        let started = Date()
+        var previous = ""
+        var completed = 0
+        var firstTurn: String?
+        var verifiedAt: Date?
+        print("Ready for two new questions in the isolated Desktop conversation.")
+        fflush(stdout)
+        while Date().timeIntervalSince(started) < 400 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            guard monitor.problem.isEmpty, !monitor.journalProblem, !monitor.deliveryProblem else {
+                print("Acceptance stopped:", monitor.decisions.first?.result ?? "monitor or storage error")
+                return false
+            }
+            let records = monitor.decisions
+            let snap = monitor.snapshot.sessions.first
+            let status =
+                "planned:\(monitor.state.scheduledAutomatically.count) attempts:\(records.count) "
+                + (monitor.desktopWait.values.first ?? snap?.phase.rawValue ?? "waiting")
+            if previous != status {
+                print(status, Date())
+                previous = status
+                fflush(stdout)
+            }
+            guard records.count <= 2 else { return false }
+            if records.count > completed, let job = records.first, job.finishedAt != nil {
+                guard job.session == thread, job.at >= job.deadline, job.result == "已验证：原题已关闭，同轮答案匹配",
+                    job.action == (completed == 0 ? "选择第 2 项" : "选择第 1 项"),
+                    firstTurn == nil || firstTurn == job.turn,
+                    try audit(home: home, suffix: String(thread.suffix(6)), codex: reader.codex)
+                else {
+                    print("Desktop receipt, timing or question order failed.")
+                    return false
+                }
+                firstTurn = job.turn
+                completed += 1
+                print("Verified question", completed, job.action, job.at, "deadline", job.deadline)
+                fflush(stdout)
+                if completed == 2 { verifiedAt = Date() }
+            }
+            if let verifiedAt, Date().timeIntervalSince(verifiedAt) > 10, let turn = firstTurn {
+                let history = try DB(.history, in: reader.codex)
+                let latest = try history.rows(
+                    "SELECT turn_id,status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",
+                    [thread]
+                ).first
+                try history.validate()
+                guard latest?.first == turn else { return false }
+                if latest?.last == "completed" {
+                    return try audit(home: home, suffix: String(thread.suffix(6)), codex: reader.codex)
+                        && monitor.state.spent.count == 2
+                }
+            }
+        }
+        print("Timed out waiting for both Desktop receipts.")
+        return false
+    }
 
     static func inspect() -> Bool {
         do {
@@ -12,7 +100,7 @@ enum DesktopChecks {
             let history = try DB(.history, in: reader.codex)
             let threads = try index.rows(
                 """
-                SELECT id,name FROM threads WHERE archived=0 AND thread_source='user'
+                SELECT id,name,thread_source FROM threads WHERE archived=0 AND thread_source IN ('user','agent_created_thread')
                 AND updated_at>=? ORDER BY updated_at DESC LIMIT 100
                 """, [String(Int(Date().timeIntervalSince1970 - 3 * 86400))])
             let candidates = try threads.filter { row in
@@ -45,7 +133,8 @@ enum DesktopChecks {
             let target = Session(
                 client: .codex, key: row[0], turn: "", title: "", phase: .choice, changed: Date(), cwd: "",
                 revision: "")
-            let current = reader.recheck(target)
+            let current = Reader(acceptanceThread: row[2] == "agent_created_thread" ? row[0] : nil).recheck(
+                target)
             guard current.issues.isEmpty, let active = current.sessions.first,
                 active.phase == .choice, active.evidence?.chat?.message == "选择第 2 项"
             else {
@@ -66,7 +155,7 @@ enum DesktopChecks {
         return false
     }
 
-    // The only press test is on a private AppKit fixture created by this test process.
+    // This press test is on a private AppKit fixture created by this test process.
     // It cannot target Codex, a user-supplied PID or any pre-existing window.
     static func checkNativeFixture() throws -> Bool {
         guard AXIsProcessTrusted() else {
@@ -141,7 +230,7 @@ enum DesktopChecks {
         return true
     }
 
-    static func audit(home: URL, suffix: String, report: Bool = true) throws -> Bool {
+    static func audit(home: URL, suffix: String, report: Bool = true, codex: URL? = nil) throws -> Bool {
         guard suffix.count == 6, suffix.allSatisfy(\.isHexDigit) else {
             print("Expected the six-character Codex session suffix.")
             return false
@@ -155,7 +244,7 @@ enum DesktopChecks {
             print("No unambiguous choice attempt.")
             return false
         }
-        let directory = home.appendingPathComponent(".codex")
+        let directory = codex ?? home.appendingPathComponent(".codex")
         let db = try DB(.history, in: directory)
         let queue = try DB(.queue, in: directory)
         // Legacy journal times have whole-second precision. Never infer success from the CLI exit code.

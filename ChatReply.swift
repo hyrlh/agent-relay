@@ -6,6 +6,7 @@ struct ChatReply {
     let reason: String
     let hasChoice: Bool
     let routine: Bool
+    let singleChoice: Int?
 
     private typealias Fields = [String: Any]
     private struct Answer {
@@ -16,6 +17,7 @@ struct ChatReply {
 
     private init(_ answers: [(number: Int, answer: Answer)], routine: Bool = false) {
         self.routine = routine
+        singleChoice = answers.count == 1 ? answers[0].answer.index : nil
         let numbered = answers.count > 1 || answers[0].number != 1
         message = answers.map { numbered ? "第 \($0.number) 题：\($0.answer.text)" : $0.answer.text }
             .joined(separator: "；")

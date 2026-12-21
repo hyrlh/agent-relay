@@ -19,6 +19,9 @@
 - Codex 的 `agentMessage.questions[].options` 可能是字符串数组或 `null`。选项和正文只用于本机判断；代发和记录仅使用固定短句与原始序号。变更问题识别时同时验证手动回复、排队输入、选项变化和中断会撤销旧计划。
 - `bash build.sh` 后运行 `build/RelayTests --timer`，使用隔离会话等待 61 秒，验证选项、文字、Git 和普通确认各触发一次。不要向真实会话发测试消息；Codex CLI 入队成功不代表任务已经恢复。
 
+- 改动桌面单选时先运行 `build/RelayTests --check-native-fixture`。仅在用户单独授权的隔离测试会话里按 README 跑 `--accept-desktop`。创建工具产生的会话来源是 `agent_created_thread`，不能为测试放开正常的用户会话扫描范围。
+- Codex Desktop 的单选按钮不一定支持 AXPress；仅在唯一的目标窗口与卡片内核对焦点后操作。选择可直接提交，不追加发送或回车。按原轮次、题目标识、选项和卡片关闭状态验证，不把入队或焦点变化当作成功。
+
 ## 菜单栏定位回归
 
 - 修改菜单栏弹窗时先运行 `bash build.sh`。它覆盖坐标计算；`--preview` 使用独立窗口，不能验证菜单栏定位。

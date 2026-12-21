@@ -14,11 +14,20 @@ final class Monitor: ObservableObject {
     @Published private(set) var journalProblem = false
     @Published private(set) var diagnosticProblem = false
     @Published private(set) var deliveryProblem = false
+    @Published private(set) var desktopWait = [String: String]()
     var refreshBadge: ((MenuBadge) -> Void)?
     private var timer: Timer?
-    private let storage = Storage(
+    private let storage: Storage
+    private let reader: Reader
+    init(
+        reader: Reader = Reader(),
+        storage: Storage = Storage(
         file: FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Agent Relay/state.json"))
+                .appendingPathComponent("Library/Application Support/Agent Relay/state.json"))
+    ) {
+        self.reader = reader
+        self.storage = storage
+    }
     private var saved: Data?
     private lazy var diagnostics = storage.diagnostics
     var journalURL: URL { storage.journal.file }
@@ -83,6 +92,11 @@ final class Monitor: ObservableObject {
         if deliveryProblem { warnings.append("代发异常，请查看记录") }
         if !notificationHint.isEmpty { warnings.append(notificationHint) }
         if pending.contains(where: { $0.phase == .failed }) { warnings.append("有会话运行出错") }
+        if pending.contains(where: { $0.hasCodexCard && state.scheduledAutomatically.contains($0.ticket) })
+            && !DesktopAccess.trusted
+        {
+            warnings.append("桌面单选需要辅助功能权限，请查看设置")
+        }
         return MenuBadge(count: pending.count, paused: state.paused, warnings: warnings)
     }
     func badge() {
@@ -124,7 +138,8 @@ final class Monitor: ObservableObject {
                 scheduleNextScan()
             }
             let knownIssues = Set(snapshot.issues.keys)
-            let snap = await Task.detached(priority: .utility) { Reader().scan(knownIssues: knownIssues) }.value
+            let reader = self.reader
+            let snap = await Task.detached(priority: .utility) { reader.scan(knownIssues: knownIssues) }.value
             guard !state.paused else { return }
             let now = Date()
             if journalProblem { loadHistory() }
@@ -133,6 +148,7 @@ final class Monitor: ObservableObject {
             lastScan = now
             // Never schedule work from display-only cached rows.
             let changes = state.process(snap, now: now)
+            desktopWait = desktopWait.filter { state.scheduledAutomatically.contains($0.key) }
             guard save() else { return }
             if !changes.alerts.isEmpty {
                 notify("有 \(changes.alerts.count) 个会话需要查看", "请从菜单栏打开 Agent Relay。")
@@ -140,7 +156,22 @@ final class Monitor: ObservableObject {
             for session in changes.eligible {
                 guard !state.paused, problem.isEmpty else { return }
                 guard state.scheduledAutomatically.contains(session.ticket) else { continue }
-                let fresh = await Task.detached(priority: .utility) { Reader().recheck(session) }.value
+                let desktop = DesktopDelivery(session, reader: reader)
+                if let desktop,
+                    let issue = await Task.detached(priority: .utility, operation: { desktop.readiness() })
+                        .value
+                {
+                    if issue == .takeover {
+                        state.skip(session)
+                        save()
+                    } else {
+                        desktopWait[session.ticket] = issue.rawValue
+                        badge()
+                    }
+                    continue
+                }
+                desktopWait[session.ticket] = nil
+                let fresh = await Task.detached(priority: .utility) { reader.recheck(session) }.value
                 guard !state.paused, problem.isEmpty else { return }
                 recordReads(fresh)
                 if let issue = fresh.issues[session.client] {
@@ -159,9 +190,19 @@ final class Monitor: ObservableObject {
                 var decision = Decision(
                     session, delivery: command, deadline: deadline, now: Date())
                 guard logDecision(decision) else { return }
+                let disk = storage
                 // Dispatch independently. A busy DSH profile must not block monitoring of other sessions.
                 Task {
-                    let result = await Task.detached(priority: .utility) { command.run() }.value
+                    let result = await Task.detached(priority: .utility) {
+                        if let desktop {
+                            return desktop.run {
+                                guard let saved = try? disk.read() else { return false }
+                                return saved.automatic && !saved.paused
+                                    && saved.spent.contains(session.ticket)
+                            }
+                        }
+                        return command.run()
+                    }.value
                     decision.finishedAt = Date()
                     decision.result = result.message
                     guard logDecision(decision) else { return }

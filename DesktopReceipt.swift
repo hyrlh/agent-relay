@@ -1,5 +1,40 @@
 import Foundation
 
+// Ephemeral: labels, question and item identifier are not part of a Decision or the saved state.
+struct DesktopQuestion: Equatable {
+    let item: String
+    let ordinal: String
+    let index: Int
+    let title: String
+    let labels: [String]
+    let choice: Int
+
+    init?(item: String, ordinal: String, pending: [(offset: Int, element: Any)], reply: ChatReply) {
+        guard pending.count == 1, let first = pending.first, let selected = reply.singleChoice,
+            let question = first.element as? [String: Any], let title = question["title"] as? String,
+            !title.isEmpty, !item.isEmpty, let options = question["options"] as? [Any],
+            options.indices.contains(selected), question["multiSelect"] as? Bool != true,
+            question["multiple"] as? Bool != true
+        else { return nil }
+        let labels = options.compactMap { raw -> String? in
+            if let name = raw as? String { return name }
+            guard let fields = raw as? [String: Any] else { return nil }
+            return (fields["label"] ?? fields["title"] ?? fields["text"] ?? fields["value"]) as? String
+        }
+        guard labels.count == options.count, Set(labels).count == labels.count else { return nil }
+        self.item = item
+        self.ordinal = ordinal
+        self.title = title
+        self.index = first.offset
+        self.labels = labels
+        self.choice = selected
+    }
+
+    var receipt: DesktopReceipt {
+        DesktopReceipt(item: item, index: index, question: title, answer: labels[choice])
+    }
+}
+
 // Read only: match answers recorded by Desktop, never construct messages in this format.
 struct DesktopReceipt {
     let item: String

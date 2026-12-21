@@ -141,6 +141,7 @@ struct Evidence {
     var check: ProjectCheck?
     var turnStart: Date?
     var chat: ChatReply?
+    var desktop: DesktopQuestion?
 
     mutating func identify(_ identity: String) {
         requestKey = SHA256.hash(data: Data(identity.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -160,7 +161,15 @@ struct Session: Identifiable {
     var evidence: Evidence?
     var projectScope: ProjectScope? { ProjectScope(client: client, directory: cwd) }
     var id: String { client.rawValue + "/" + key }
-    var ticket: String { id + "/" + turn }
+    var hasCodexCard: Bool { client == .codex && (evidence?.questionCount ?? 0) > 0 && evidence?.chat != nil }
+    var ticket: String {
+        let base = id + "/" + turn
+        guard client == .codex, let card = evidence?.desktop else { return base }
+        let identity = "\(card.item)/\(card.index)"
+        return base + "/card/"
+            + SHA256.hash(data: Data(identity.utf8)).prefix(12)
+            .map { String(format: "%02x", $0) }.joined()
+    }
     var legacyEvent: String { ticket + "/" + phase.rawValue }
     var event: String {
         guard let key = evidence?.requestKey, evidence?.superseded != true else { return legacyEvent }
@@ -181,6 +190,7 @@ enum Signal {
         guard let text else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !value.isEmpty && value != "继续" && value != "markdown" && !ChatReply.isGenerated(value)
+            && !value.hasPrefix("<send_user_message_question_reply>")
             && !ProjectCheck.allCases.contains { $0.reply.lowercased() == value }
     }
 
@@ -341,6 +351,7 @@ struct RelayState: Codable {
     var chatFrom: Date?
     // Keep existing chat plans but don't turn old authorization reminders into new replies.
     var routineFrom: Date?
+    var desktopFrom: Date?
     // Bind each countdown to the directory seen at scheduling, not to a permission list.
     var scheduledScopes: [String: ProjectScope]?
     var automatic: Bool { automaticEnabled ?? true }
@@ -427,6 +438,7 @@ struct RelayState: Codable {
         if checksFrom == nil { checksFrom = now }
         if chatFrom == nil { chatFrom = now }
         if routineFrom == nil { routineFrom = now }
+        if desktopFrom == nil { desktopFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped && snapshot.issues[$0.client] == nil }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
@@ -461,7 +473,11 @@ struct RelayState: Codable {
             if seen.insert(s.event).inserted {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
                 if let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
-                    !spent.contains(s.ticket), defaultUsed?.contains(s.id) != true || s.hasDistinctInput,
+                    !s.hasCodexCard || (s.evidence?.desktop != nil && s.timerOrigin > (desktopFrom ?? now)),
+                    !spent.contains(s.ticket),
+                    defaultUsed?.contains(s.id) != true || s.hasDistinctInput
+                        || (s.hasCodexCard
+                            && spent.contains(where: { $0.hasPrefix(s.id + "/" + s.turn + "/card/") })),
                     let action = action(for: s)
                 {
                     if let scope = action.scope {
@@ -493,8 +509,11 @@ struct RelayState: Codable {
             let limit = deadlines[s.event], now >= limit,
             let answer = reply(for: s), let live = current.sessions.first(where: { $0.id == s.id }),
             reply(for: live) == answer,
-            live.event == s.event, live.revision == s.revision, live.cwd == s.cwd,
-            live.changed == s.changed, live.hasDistinctInput == s.hasDistinctInput
+            live.event == s.event, live.cwd == s.cwd, live.hasDistinctInput == s.hasDistinctInput,
+            s.hasCodexCard
+                ? (s.evidence?.desktop != nil && s.evidence?.desktop == live.evidence?.desktop
+                    && live.title == s.title)
+                : (live.revision == s.revision && live.changed == s.changed)
         else {
             autoTickets?.remove(s.ticket)
             return false
@@ -584,7 +603,7 @@ struct Decision: Codable, Identifiable {
         turn = s.turn
         action = delivery.reply
         reason = s.phase.rawValue
-        trigger = "默认到时"
+        trigger = s.hasCodexCard ? "桌面单选" : "默认到时"
         self.deadline = deadline
         at = now
     }
