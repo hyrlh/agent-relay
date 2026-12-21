@@ -184,6 +184,38 @@ enum Signal {
             && !ProjectCheck.allCases.contains { $0.reply.lowercased() == value }
     }
 
+    // Recognize the entire request, never a safe-looking prefix or a quoted example inside a proposal.
+    static func isRoutineConfirmation(_ raw: String) -> Bool {
+        guard raw.utf8.count <= 4096 else { return false }
+        let lines = raw.split(whereSeparator: \.isNewline)
+        guard let first = lines.first, isRoutineHeading(String(first)) else { return false }
+        return lines.count == 1 || ChatReply.listedChoices(raw)?.count == lines.count - 1
+    }
+
+    static func isRoutineHeading(_ raw: String) -> Bool {
+        guard raw.utf8.count <= 300 else { return false }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+        let prefixes = ["是否同意我", "是否同意", "是否允许我", "能否允许我", "请允许我", "请确认是否允许我"]
+        guard let prefix = prefixes.first(where: text.hasPrefix) else { return false }
+        let subject = String(text.dropFirst(prefix.count))
+        let forms = [
+            #"^(?:采用|使用|选用)(?:(?:方案[A-Za-z0-9一二三四五六七八九十]{1,3}|默认|推荐)的?)?(?:展示方式|显示方式|报告格式|显示格式|输出格式|配色|布局|排版)吗?[？?。]?$"#,
+            #"^(?:将|把)?(?:结果|分析结果|报告|摘要)(?:输出|整理|展示|显示)(?:成|为)(?:表格|列表|图表|Markdown|JSON)吗?[？?。]?$"#,
+            #"^(?:继续)?(?:分析|检查|对比|整理|汇总)(?:已有|现有|已提供|上述)的?(?:日志|日志片段|分析结果)吗?[？?。]?$"#,
+        ]
+        return forms.contains {
+            subject.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
+
+    // Never treat a conditional external action as an invitation to just say "continue".
+    static func confirmationAction(_ text: String) -> String? {
+        guard let marker = text.range(of: "确认后", options: .backwards) else { return nil }
+        let clause = text[marker.upperBound...].prefix { !"。！？!?\n".contains($0) }
+        return ["推送", "发布", "部署", "删除", "提交"].first { clause.contains($0) }
+    }
+
     // Match an actual request for consent, not descriptions of a permission, release or past commit.
     static func consentPhrase(_ text: String) -> String? {
         let value = text.lowercased()
@@ -195,7 +227,10 @@ enum Signal {
             "please approve", "please authorize", "do you approve", "do you authorize",
             "waiting for approval", "requesting permission to", "may i proceed with",
         ]
-        return phrases.first(where: value.contains)
+        guard let phrase = phrases.first(where: value.contains), !isRoutineConfirmation(text) else {
+            return nil
+        }
+        return phrase
     }
 
     static func classify(_ text: String, hasQuestion: Bool = false) -> Phase {
@@ -211,8 +246,8 @@ enum Signal {
                 "please confirm", "waiting for approval", "waiting for your",
             ].contains { end.contains($0) }
             || ChatReply.listedChoices(end) != nil
-        if consentPhrase(end) != nil { return .approval }
-        if hasQuestion { return .question }
+        if consentPhrase(end) != nil || confirmationAction(end) != nil { return .approval }
+        if hasQuestion || isRoutineConfirmation(msg) { return .question }
         // Preserve the original standalone replies before considering general questions.
         let formats = [
             "输出格式用 markdown 还是 json？", "markdown 还是 json？", "markdown or json?",
@@ -304,6 +339,8 @@ struct RelayState: Codable {
     var checksFrom: Date?
     // Newly supported chat replies must never adopt pre-upgrade questions or idle turns.
     var chatFrom: Date?
+    // Keep existing chat plans but don't turn old authorization reminders into new replies.
+    var routineFrom: Date?
     // Bind each countdown to the directory seen at scheduling, not to a permission list.
     var scheduledScopes: [String: ProjectScope]?
     var automatic: Bool { automaticEnabled ?? true }
@@ -317,6 +354,7 @@ struct RelayState: Codable {
             info.requestKey != nil, !info.superseded, info.inputAt == nil,
             let automaticFrom, let chatFrom, s.timerOrigin > max(automaticFrom, chatFrom)
         {
+            if chat.routine, s.timerOrigin <= (routineFrom ?? .distantFuture) { return nil }
             return (chat.message, nil)
         }
         guard s.phase == .projectCheck, let info = s.evidence, let check = info.check,
@@ -388,6 +426,7 @@ struct RelayState: Codable {
         if automaticFrom == nil { automaticFrom = now }
         if checksFrom == nil { checksFrom = now }
         if chatFrom == nil { chatFrom = now }
+        if routineFrom == nil { routineFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped && snapshot.issues[$0.client] == nil }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.

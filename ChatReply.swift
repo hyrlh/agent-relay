@@ -5,6 +5,7 @@ struct ChatReply {
     let message: String
     let reason: String
     let hasChoice: Bool
+    let routine: Bool
 
     private typealias Fields = [String: Any]
     private struct Answer {
@@ -13,7 +14,8 @@ struct ChatReply {
         var text: String { index.map { "选择第 \($0 + 1) 项" } ?? "继续" }
     }
 
-    private init(_ answers: [(number: Int, answer: Answer)]) {
+    private init(_ answers: [(number: Int, answer: Answer)], routine: Bool = false) {
+        self.routine = routine
         let numbered = answers.count > 1 || answers[0].number != 1
         message = answers.map { numbered ? "第 \($0.number) 题：\($0.answer.text)" : $0.answer.text }
             .joined(separator: "；")
@@ -38,8 +40,11 @@ struct ChatReply {
 
     // A chat preference is not a permission grant. Check the context and all labels, not just the title.
     private static func needsHuman(_ text: String) -> Bool {
+        if Signal.isRoutineConfirmation(text) {
+            return listedChoices(text)?.contains(where: needsHuman) ?? false
+        }
         let value = text.lowercased()
-        return Signal.consentPhrase(value) != nil
+        return Signal.consentPhrase(value) != nil || Signal.confirmationAction(value) != nil
             || [
                 "授权", "审批", "批准", "允许", "同意提交", "权限", "写操作", "本人确认", "支付", "付费", "扣费",
                 "是否执行", "是否运行", "执行命令", "确认执行", "run this command",
@@ -52,6 +57,7 @@ struct ChatReply {
     static func structured(_ pending: [(offset: Int, element: Any)], context: String = "") -> ChatReply? {
         guard !pending.isEmpty, pending.count <= 32, !needsHuman(context) else { return nil }
         var answers = [(Int, Answer)]()
+        var routine = Signal.isRoutineConfirmation(context)
         for (offset, raw) in pending {
             guard let question = raw as? Fields,
                 !["isSecret", "sensitive", "requiresApproval", "requiresConfirmation"].contains(where: {
@@ -62,6 +68,7 @@ struct ChatReply {
             else { return nil }
             let title = (question["title"] ?? question["question"] ?? question["prompt"]) as? String ?? ""
             guard !needsHuman(title) else { return nil }
+            routine = routine || Signal.isRoutineConfirmation(title)
             let rawOptions = question["options"] ?? NSNull()
             guard rawOptions is NSNull || rawOptions is [Any] else { return nil }
             if let options = rawOptions as? [Any], !options.isEmpty {
@@ -72,7 +79,7 @@ struct ChatReply {
                 answers.append((offset + 1, answer))
             }
         }
-        return ChatReply(answers)
+        return ChatReply(answers, routine: routine)
     }
 
     private static func pick(_ options: [Any], question: Fields = [:]) -> Answer? {
@@ -132,9 +139,11 @@ struct ChatReply {
                 list.append(value)
             } else {
                 guard list.count >= 2,
-                    value.range(
-                        of: #"(?i)选[择项哪]|你想|您想|更喜欢|偏好|用哪|要哪|哪种|哪个|哪一|\b(which|choose|select|pick|prefer)\b"#,
-                        options: .regularExpression) != nil
+                    Signal.isRoutineHeading(value)
+                        || value.range(
+                            of:
+                                #"(?i)选[择项哪]|你想|您想|更喜欢|偏好|用哪|要哪|哪种|哪个|哪一|\b(which|choose|select|pick|prefer)\b"#,
+                            options: .regularExpression) != nil
                 else { return nil }
                 return list.reversed()
             }
@@ -165,6 +174,6 @@ struct ChatReply {
         {
             return nil
         }
-        return ChatReply([(1, answer)])
+        return ChatReply([(1, answer)], routine: Signal.isRoutineConfirmation(raw))
     }
 }

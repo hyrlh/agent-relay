@@ -1130,6 +1130,79 @@ enum RelayTests {
         func card(_ options: [Any], title: String = "选择一种布局？") throws -> Session {
             try chat(["questions": [["title": title, "options": options]]], open: true)
         }
+        // Confirmation wording alone does not turn a presentation choice into an authorization.
+        let routineQuestions = [
+            "是否同意采用方案 A 的展示方式？", "是否允许我继续分析已有日志？",
+            "是否同意采用推荐的报告格式？", "是否同意将结果输出成表格？",
+        ]
+        for title in routineQuestions {
+            let plain = try chat(["text": title])
+            check(plain.phase == .question && answer(plain) == "继续", "routine confirmation: \(title)")
+            let option = try card(["甲", "乙（推荐）"], title: title)
+            check(option.phase == .choice && answer(option) == "选择第 2 项", "recommendation: \(title)")
+            let choice = try card(["甲", "乙"], title: title)
+            var plan = countdown(choice)
+            check(plan.scheduledAutomatically.contains(choice.ticket), "schedule confirmed preference")
+            check(answer(choice) == "选择第 1 项", "first available preference")
+            check(
+                !plan.process(Snapshot(sessions: [choice]), now: deadline).eligible.isEmpty
+                    && plan.claim(choice, current: reader.recheck(choice, at: deadline), now: deadline),
+                "eligible and verified at deadline")
+            let dshPrompt = try readDSHCheck(startMS: 1_799_999_995_000, text: title)
+            check(answer(dshPrompt) == "继续", "DSH routine confirmation: \(title)")
+        }
+        let regular = try card(["是", "否"], title: "是否同意使用方案 B 的显示格式？")
+        check(answer(regular) == "选择第 1 项", "other format and scheme")
+        let listed = try chat(["text": "是否同意采用推荐的报告格式？\n1. 表格\n2. 列表（推荐）"])
+        check(answer(listed) == "选择第 2 项", "numbered presentation choices")
+        check(answer(try chat(["text": "是否同意将结果输出为 JSON？"])) == "继续", "case-insensitive format")
+        check(
+            answer(try chat(["text": "是否同意采用推荐的报告格式？\n1. 上传并发布\n2. 本地"])) == nil,
+            "check every listed option")
+        try writeDSH(
+            active: false, open: true,
+            cards: [["title": routineQuestions[1], "options": ["继续（推荐）", "取消"]]])
+        check(answer(reader.recheck(dsh, at: start).sessions[0]) == "选择第 1 项", "DSH active preference")
+        var priorVersion = RelayState()
+        priorVersion.automaticFrom = before
+        priorVersion.chatFrom = before
+        let afterUpgradePrompt = Snapshot(sessions: [regular])
+        check(
+            priorVersion.process(afterUpgradePrompt, now: deadline).eligible.isEmpty
+                && priorVersion.scheduledAutomatically.isEmpty,
+            "do not reclassify old reminders into instant replies")
+        let gated = try chat(["text": "整理完成，等你的确认。确认后将按方案修改、检查、提交并推送。"])
+        check(
+            gated.phase == .approval && gated.evidence?.reason.contains("推送") == true
+                && answer(gated) == nil, "explain conditional push instead of promising a reply")
+        for unsafe in [
+            "是否批准需要额外权限的操作？", "是否允许我继续分析已有日志并上传？",
+            "是否同意采用方案 A 的展示方式？确认后推送。", "申请读取受限文件。\n是否允许我继续分析已有日志？",
+            "是否允许我继续分析其他用户的日志？", "是否同意将结果输出成表格并发送？",
+        ] {
+            check(answer(try chat(["text": unsafe])) == nil, "not a standalone preference")
+            check(answer(try card(["是（推荐）", "否"], title: unsafe)) == nil, "no implicit permission")
+        }
+        check(
+            answer(try card(["上传并推送（推荐）", "否"], title: routineQuestions[0])) == nil,
+            "check option content even when the title is routine")
+        let flagged = try chat(
+            [
+                "questions": [
+                    [
+                        "title": routineQuestions[2], "options": ["是", "否"],
+                        "requiresApproval": true,
+                    ]
+                ]
+            ], open: true)
+        check(answer(flagged) == nil, "explicit approval metadata takes precedence over a routine title")
+        let reclassified = try card(["是", "否"], title: routineQuestions[3])
+        var reclassifiedPlan = countdown(reclassified)
+        _ = try card(["是", "否"], title: "是否批准需要额外权限的操作？")
+        check(
+            !reclassifiedPlan.claim(
+                reclassified, current: reader.recheck(reclassified, at: deadline), now: deadline),
+            "stop when a preference turns into a privilege request")
         let preferred = try card(["第一项", "private-option（推荐）"])
         var preferences = countdown(preferred)
         check(
@@ -1333,7 +1406,7 @@ enum RelayTests {
             }
             let timerChoice = timed(preferred)
             let timerText = timed(try chat(["text": "还有哪些要求？"]))
-            let timerSnapshot = Snapshot(sessions: [timerRequest, timerChoice, timerText])
+            let timerSnapshot = Snapshot(sessions: [timerRequest, timerChoice, timerText, timed(regular)])
             _ = timerState.process(Snapshot(), now: now.addingTimeInterval(-1))
             _ = timerState.process(timerSnapshot, now: now)
             try storage.save(timerState)
@@ -1349,9 +1422,11 @@ enum RelayTests {
                 Thread.sleep(forTimeInterval: 0.25)
             } while Date().timeIntervalSince(now) < 61
             check(
-                dispatches == [ProjectCheck.latest.reply, "选择第 2 项", "继续"],
+                dispatches == [ProjectCheck.latest.reply, "选择第 2 项", "继续", "选择第 1 项"],
                 "one eligible event per session after one minute")
-            print("Wall timer passed: 60 s, exactly one simulated handoff each for Git, choice and free text")
+            print(
+                "Wall timer passed: 60 s, one handoff each for Git, choice, free text and routine confirmation"
+            )
         }
     }
 }

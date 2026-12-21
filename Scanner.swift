@@ -199,10 +199,7 @@ struct Reader {
         }
         let titles = questions.compactMap { ($0 as? Object)?["title"] as? String }
         let hasOptions = questions.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
-        let phrase =
-            questions.isEmpty
-            ? Signal.consentPhrase(String(row[4].suffix(400)))
-            : titles.compactMap(Signal.consentPhrase).first
+        let prompts = questions.isEmpty ? [String(row[4].suffix(400))] : titles
         var phase: Phase
         var reason: String
         var chat: ChatReply?
@@ -212,7 +209,10 @@ struct Reader {
         if let check {
             phase = .projectCheck
             reason = "完整匹配单项 Git 只读请求「\(check.rawValue)」。"
-        } else if let phrase {
+        } else if let action = prompts.compactMap(Signal.confirmationAction).first {
+            phase = .approval
+            reason = "提问中「确认后」涉及「\(action)」，需在原会话确认。"
+        } else if let phrase = prompts.compactMap(Signal.consentPhrase).first {
             phase = .approval
             reason = (questions.isEmpty ? "正文" : "问题标题") + "含请求用语「\(phrase)」，尚未核实系统审批。"
         } else if !questions.isEmpty {
@@ -237,6 +237,7 @@ struct Reader {
             default: reason = chat == nil ? "无法确认是可代答的普通提问，仅提醒。" : "末轮文字正在等待答复。"
             }
         }
+        if chat?.routine == true { reason = "完整匹配展示偏好或已有资料分析，不是权限审批。" }
         guard
             let later = try hist.rows(
                 """
@@ -414,6 +415,9 @@ struct Reader {
                 let check = phase == .projectCheck ? ProjectCheck.match(response) : nil
                 let reason =
                     check.map { "DSH 单项 Git 只读请求「\($0.rawValue)」。" }
+                    ?? Signal.confirmationAction(String(response.suffix(400))).map {
+                        "DSH 提问中「确认后」涉及「\($0)」，需在原会话确认。"
+                    }
                     ?? Signal.consentPhrase(String(response.suffix(400))).map {
                         "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
                     } ?? "根据 DSH 最近一轮的回复摘要判断。"

@@ -8,7 +8,7 @@
 ## 自动答复回归
 
 - Codex 的 `agentMessage.questions[].options` 可能是字符串数组或 `null`。选项和正文只用于本机判断；代发和记录仅使用固定短句与原始序号。变更问题识别时同时验证手动回复、排队输入、选项变化和中断会撤销旧计划。
-- `bash build.sh` 后运行 `build/RelayTests --timer`，使用隔离会话等待 61 秒，验证选项、文字、Git 三类任务各触发一次。不要向真实会话发测试消息；Codex CLI 入队成功不代表任务已经恢复。
+- `bash build.sh` 后运行 `build/RelayTests --timer`，使用隔离会话等待 61 秒，验证选项、文字、Git 和普通确认各触发一次。不要向真实会话发测试消息；Codex CLI 入队成功不代表任务已经恢复。
 
 ## 菜单栏定位回归
 
