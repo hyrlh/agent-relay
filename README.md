@@ -205,4 +205,12 @@ AGENT_RELAY_PREVIEW="$PWD/build/warning.png" "$bin" --preview --warning
 
 要检查多屏弹窗位置，请只运行一个 Agent Relay 实例，收起面板，运行 `build/RelayTests --check-popup`。在 20 秒内点击目标屏幕上的图标，保持鼠标不动，直到测试结束。
 
+### Codex Desktop 选择题诊断
+
+以下工具只编入测试程序，不修改客户端数据库、发送聊天消息或点击 Codex 按钮。**1.9.1 的应用仍使用消息队列，不能把入队当成题目已回答。**
+
+- `build/RelayTests --check-desktop-receipt <会话末六位>`：只读核对最近一次单题代发。要求 30 秒内同轮出现匹配题目标识、题干和选项的回答，且队列和下一轮没有同样的普通文字。缺证据时返回非零。即使匹配，也不能单凭时间判定是谁回答的。
+- `build/RelayTests --check-native-fixture`：用 macOS 辅助功能，只在测试程序创建的独立 AppKit 窗口选择推荐项并提交，不能替代真实 Codex 验收。
+- `build/RelayTests --inspect-desktop`：只读检查独立测试会话的卡片。先暂停旧版代发，保持唯一命名的测试会话可见；题目为「Relay 验收：请选择展示方式」，选项依次为「表格」「列表（推荐）」。实际选项变化、窗口不匹配、已回答或无法核对时返回非零。测试进程的辅助功能权限不代表安装的应用已有权限。
+
 构建和测试使用系统 Swift 工具链与 SQLite。可通过 `AGENT_RELAY_BUILD_DIR` 指定其他构建目录。

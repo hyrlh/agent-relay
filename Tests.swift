@@ -43,6 +43,30 @@ enum RelayTests {
     }
 
     static func main() throws {
+        if CommandLine.arguments.contains("--desktop-test-window") {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            DesktopTestWindow().run()
+            return
+        }
+        if CommandLine.arguments.contains("--check-native-fixture") {
+            if try !DesktopChecks.checkNativeFixture() { exit(1) }
+            return
+        }
+        if CommandLine.arguments.contains("--inspect-desktop") {
+            if !DesktopChecks.inspect() { exit(1) }
+            return
+        }
+        if CommandLine.arguments.contains("--check-desktop-receipt") {
+            let suffix = CommandLine.arguments.last ?? ""
+            do {
+                let home = FileManager.default.homeDirectoryForCurrentUser
+                if try !DesktopChecks.audit(home: home, suffix: suffix) { exit(1) }
+            } catch {
+                print("Unable to verify the Desktop receipt.")
+                exit(2)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--check-popup") {
             checkPopup()
             return
@@ -53,6 +77,29 @@ enum RelayTests {
             count += 1
         }
         let start = Date(timeIntervalSince1970: 1_800_000_000)
+        // Only parse synthetic local receipts. This is never sent to a client.
+        let receipt = DesktopReceipt(item: "ask-2", index: 0, question: "布局", answer: "列表")
+        let exact =
+            #"<send_user_message_question_reply>[{"questionItemId":"[\"demo\",\"ask-2\",0]","question":"布局","answer":"列表"}]</send_user_message_question_reply>"#
+        check(receipt.match(exact) == .exact, "exact Desktop question receipt")
+        check(receipt.match("选择第 2 项") == .absent, "queued text is not a receipt")
+        check(
+            receipt.match(exact.replacingOccurrences(of: "ask-2", with: "ask-1")) == .absent,
+            "an earlier question in the same turn is not an acknowledgement")
+        check(
+            receipt.match(exact.replacingOccurrences(of: ",0]", with: ",1]")) == .absent,
+            "a different index in the same card does not match")
+        check(
+            receipt.match(exact.replacingOccurrences(of: ",0]", with: ",false]")) == .absent,
+            "a boolean is not a question number")
+        check(
+            receipt.match(exact.replacingOccurrences(of: "列表", with: "表格")) == .different,
+            "a different answer is not a successful delivery")
+        check(
+            receipt.match(exact.replacingOccurrences(of: "布局", with: "颜色")) == .different,
+            "changed question text must be reviewed")
+        check(receipt.match("example: " + exact) == .absent, "quoted example is not a receipt")
+        check(receipt.match(String(exact.dropLast())) == .absent, "truncated receipt")
         let deadline = start.addingTimeInterval(3600)
         let uuid = UUID().uuidString
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("relay-tests-" + uuid)
@@ -1216,6 +1263,62 @@ enum RelayTests {
         let selected = Delivery(preferred, policy: preferences)!
         check(selected.arguments.last == "选择第 2 项", "use a recommended option even when it is not first")
         let audit = Decision(preferred, delivery: selected, deadline: deadline, now: deadline)
+        sql(
+            "queue_1.sqlite",
+            """
+            ALTER TABLE queued_items ADD COLUMN created_at_ms INTEGER;
+            ALTER TABLE queued_items ADD COLUMN payload_json TEXT;
+            """)
+        let auditStorage = Storage(
+            file: folder.appendingPathComponent("Library/Application Support/Agent Relay/state.json"))
+        try auditStorage.save(preferences)
+        var attempted = audit
+        attempted.finishedAt = deadline.addingTimeInterval(1)
+        try auditStorage.journal.append(attempted)
+        func receiptFound() throws -> Bool {
+            try DesktopChecks.audit(home: folder, suffix: String(uuid.suffix(6)), report: false)
+        }
+        check(try !receiptFound(), "no delivery until the matching question has an answer")
+        let desktopText = exact.replacingOccurrences(of: "ask-2", with: "ask").replacingOccurrences(
+            of: "布局", with: "选择一种布局？"
+        )
+        .replacingOccurrences(of: "列表", with: "private-option（推荐）")
+        let content = String(
+            decoding: try JSONSerialization.data(withJSONObject: ["content": [["text": desktopText]]]),
+            as: UTF8.self)
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','answer','userMessage','\(content)',
+              32,1800003601000,1800003601000,32);
+            """)
+        check(try receiptFound(), "correct question and turn, timely receipt")
+        sql(
+            "queue_1.sqlite",
+            """
+            INSERT INTO queued_items VALUES('\(uuid)',1800003600000,'{"UserInput":{"content":[{"text":"选择第 2 项"}]}}');
+            """)
+        check(try !receiptFound(), "a duplicate still queued fails the audit")
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        sql(
+            historyFile,
+            "UPDATE thread_items SET created_at_ms=1800004600000 WHERE turn_id='chat' AND item_id='answer';")
+        check(try !receiptFound(), "much later manual answer is not evidence of timely delivery")
+        sql(
+            historyFile,
+            """
+            UPDATE thread_items SET created_at_ms=1800003601000 WHERE turn_id='chat' AND item_id='answer';
+            INSERT INTO thread_turns VALUES('\(uuid)','extra','inProgress',1800003610,NULL,NULL,40);
+            INSERT INTO thread_items VALUES('\(uuid)','extra','extra-text','userMessage',
+                '{"content":[{"text":"选择第 2 项"}]}',40,1800003610000,1800003610000,40);
+            """)
+        check(try !receiptFound(), "same plain text in the next turn fails the audit")
+        sql(
+            historyFile,
+            """
+            DELETE FROM thread_turns WHERE turn_id='extra';
+            DELETE FROM thread_items WHERE turn_id='extra' OR (turn_id='chat' AND item_id='answer');
+            """)
         let stateText = try String(contentsOf: storage.file, encoding: .utf8)
         let decisionText = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
         check(
@@ -1230,7 +1333,7 @@ enum RelayTests {
         upgradeChat.automaticFrom = before
         _ = upgradeChat.process(original, now: deadline)
         check(upgradeChat.scheduledAutomatically.isEmpty, "do not adopt questions predating this feature")
-        sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
+        sql("queue_1.sqlite", "INSERT INTO queued_items(thread_id) VALUES('\(uuid)');")
         var withInput = preferences
         let queuedChoice = reader.recheck(preferred, at: deadline)
         check(

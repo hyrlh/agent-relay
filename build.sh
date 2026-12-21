@@ -27,7 +27,7 @@ PLIST
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
 if [[ -f Tests.swift ]]; then
-    xcrun swiftc -parse-as-library "${core[@]}" Tests.swift -o "$out/RelayTests"
+    xcrun swiftc -parse-as-library "${core[@]}" DesktopReceipt.swift DesktopAccess.swift DesktopChecks.swift Tests.swift -o "$out/RelayTests"
     AGENT_RELAY_TEST_BIN="$mac/AgentRelay" "$out/RelayTests"
 fi
 echo "$app"
