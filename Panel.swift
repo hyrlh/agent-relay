@@ -14,7 +14,7 @@ extension Phase {
     }
 }
 private func shortTime(_ seconds: TimeInterval) -> String {
-    if seconds <= 0 { return "已到时" }
+    if seconds <= 0 { return "到时复查" }
     if seconds > 3600 { return "\(Int(seconds/3600)) 小时 \(Int(seconds/60)%60) 分" }
     return String(format: "%02d:%02d", Int(seconds) / 60, Int(seconds) % 60)
 }
@@ -27,9 +27,10 @@ struct Panel: View {
     @State private var page = 0
     @State private var expanded: String?
 
-    init(monitor: Monitor, size: PanelSize, detail: String? = nil) {
+    init(monitor: Monitor, size: PanelSize, detail: String? = nil, previewSettings: Bool = false) {
         self.monitor = monitor
         self.size = size
+        _tab = State(initialValue: previewSettings ? 2 : 0)
         _expanded = State(initialValue: detail)
     }
 
@@ -174,11 +175,14 @@ struct Panel: View {
                             Text(selected.phase.rawValue + " · " + explanation(selected))
                             if selected.phase == .projectCheck {
                                 LabeledContent("工作目录", value: selected.cwd).textSelection(.enabled)
-                                if monitor.snapshot.issues[selected.client] == nil,
-                                    monitor.state.scheduledAutomatically.contains(selected.ticket),
-                                    let reply = monitor.state.reply(for: selected)
-                                {
-                                    LabeledContent("代发内容", value: reply)
+                            }
+                            if monitor.snapshot.issues[selected.client] == nil,
+                                monitor.state.scheduledAutomatically.contains(selected.ticket),
+                                let reply = monitor.state.reply(for: selected)
+                            {
+                                LabeledContent("代发内容", value: reply)
+                                if let chat = selected.evidence?.chat {
+                                    Text(chat.reason).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             if let info = selected.evidence {
@@ -187,7 +191,8 @@ struct Panel: View {
                                 Text(info.reason).fixedSize(horizontal: false, vertical: true)
                                 if let when = info.askedAt {
                                     LabeledContent(
-                                        "提问时间", value: when.formatted(date: .abbreviated, time: .standard))
+                                        selected.phase == .stalled ? "计时起点" : "提问时间",
+                                        value: when.formatted(date: .abbreviated, time: .standard))
                                 } else if !info.superseded {
                                     Text("缺少提问时间，使用会话时间估算。").foregroundStyle(.secondary)
                                 }
@@ -208,9 +213,13 @@ struct Panel: View {
                             }
                             LabeledContent(
                                 "最近活动", value: selected.changed.formatted(date: .abbreviated, time: .standard))
-                            if let d = monitor.state.deadlines[selected.event] {
-                                Text("截止 " + d.formatted(date: .abbreviated, time: .standard)).foregroundStyle(
-                                    .secondary)
+                            if let d = monitor.state.deadlines[selected.event],
+                                !monitor.state.spent.contains(selected.ticket)
+                            {
+                                let label =
+                                    monitor.state.scheduledAutomatically.contains(selected.ticket)
+                                    ? "代发前复查" : "仅提醒"
+                                LabeledContent(label, value: d.formatted(date: .abbreviated, time: .standard))
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -265,12 +274,16 @@ struct Panel: View {
         if monitor.state.spent.contains(s.ticket) { return "本轮已尝试发送，请查看记录" }
         if monitor.state.scheduledAutomatically.contains(s.ticket), let reply = monitor.state.reply(for: s) {
             if let check = s.evidence?.check { return "到时同意 " + check.rawValue }
+            if s.evidence?.questionCount ?? 0 > 1 { return "到时逐题回复" }
             return "到时发送「\(reply)」"
+        }
+        if s.evidence?.chat != nil {
+            return monitor.state.deadlines[s.event] == nil ? "本次已跳过" : "未安排代发"
         }
         switch s.phase {
         case .done: return "已结束"
         case .stopped: return "已停止"
-        case .pendingApproval: return "客户端报告审批待处理"
+        case .pendingApproval: return "需在客户端确认"
         case .approval: return "提问疑似涉及授权，请核对"
         case .choice: return "有选项待选择"
         case .followUp: return "请核对上下文后决定是否继续"
@@ -292,11 +305,15 @@ struct Panel: View {
                 Text(String(s.key.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
                     .secondary)
                 Spacer()
-                if !stale, !monitor.state.spent.contains(s.ticket), let d = monitor.state.deadlines[s.event] {
+                if scheduled, let d = monitor.state.deadlines[s.event] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(shortTime(d.timeIntervalSince(context.date)))
-                            .font(.caption).monospacedDigit().foregroundStyle(scheduled ? accent : .secondary)
+                            .font(.caption).monospacedDigit().foregroundStyle(accent)
                     }
+                } else if !stale, s.phase.needsAttention, !monitor.state.spent.contains(s.ticket),
+                    monitor.state.deadlines[s.event] != nil
+                {
+                    Text("仅提醒").font(.caption).foregroundStyle(.secondary)
                 }
                 Text(s.phase.rawValue).foregroundStyle(s.phase.tint).font(.caption.weight(.semibold))
                     .padding(.vertical, 3).padding(.horizontal, 8).background(
@@ -312,7 +329,7 @@ struct Panel: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(s.title)
             HStack(spacing: 8) {
-                Text(explanation(s)).foregroundStyle(scheduled ? accent : .secondary)
+                Text(explanation(s)).lineLimit(1).foregroundStyle(scheduled ? accent : .secondary)
                 Spacer()
                 Button("详情") { expanded = s.event }.buttonStyle(.link)
                 if ticket {
@@ -413,8 +430,8 @@ struct Panel: View {
                 .help("首次发生读取异常后可用，不包含会话内容。")
             Divider()
             Text("如何使用").font(.headline)
-            Text("所有项目默认处理独立的继续提问、Markdown / JSON 格式选择，以及单项 git status、git diff、git log -1 请求。每轮最多代发一次，可能消耗模型额度。")
-            Text("中断的会话会自动忽略。审批、业务选项和错误只提醒。暂停会取消待发送的自动回复。退出或睡眠期间不执行，恢复后重新核对。记录只显示代发操作及结果。")
+            Text("普通选择题优先选推荐或默认项，否则选首个可用项。无选项的提问和确认空闲的停滞会话发送「继续」。保留格式选择和三项 Git 只读回复。")
+            Text("只有显示倒计时的会话才会代发聊天消息。权限审批、敏感请求和错误仅提醒。每轮最多代发一次，可能消耗模型额度。暂停会取消计划，中断的会话会忽略。")
                 .foregroundStyle(.secondary)
             Button("显示已忽略的状态") {
                 monitor.state.hidden.removeAll()

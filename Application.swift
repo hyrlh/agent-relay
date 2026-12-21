@@ -153,7 +153,11 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             reason: "完整匹配单项 Git 只读请求「git status」。", askedAt: date.addingTimeInterval(-484),
             requestKey: "demo-git", check: .status)
         snap.sessions[3].evidence = Evidence(
-            reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1, laterTools: 2)
+            reason: "结构化问题带有可选项。", askedAt: date.addingTimeInterval(-780), questionCount: 1,
+            requestKey: "demo-choice", chat: ChatReply.text("亮色还是暗色（推荐）？"))
+        snap.sessions[4].evidence = Evidence(
+            reason: "末轮文字正在等待答复。", askedAt: date.addingTimeInterval(-360),
+            requestKey: "demo-question", chat: .resume)
         monitor.snapshot = snap
         monitor.lastScan = date
         _ = monitor.state.process(Snapshot(), now: date.addingTimeInterval(-3600))
@@ -163,8 +167,11 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             monitor.snapshot.verifiedAt[.codex] = date.addingTimeInterval(-90)
         }
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
-        let detail = CommandLine.arguments.contains("--details") ? snap.sessions[2].event : nil
-        let view = NSHostingView(rootView: Panel(monitor: monitor, size: size, detail: detail))
+        let detail = CommandLine.arguments.contains("--details") ? snap.sessions[3].event : nil
+        let view = NSHostingView(
+            rootView: Panel(
+                monitor: monitor, size: size, detail: detail,
+                previewSettings: CommandLine.arguments.contains("--settings")))
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size.dimensions), styleMask: .borderless, backing: .buffered,
             defer: false)

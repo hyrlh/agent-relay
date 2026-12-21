@@ -111,17 +111,30 @@ struct Reader {
                     phase = status.0
                     evidence = status.1
                 }
+                if phase == .stalled, evidence == nil,
+                    try hist.rows(
+                        """
+                        SELECT 1 FROM thread_items WHERE thread_id=? AND turn_id=? AND completed_at_ms IS NULL
+                        AND item_type IN ('commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','sleep')
+                        LIMIT 1
+                        """, args
+                    ).isEmpty
+                {
+                    evidence = Evidence(reason: "超过 10 分钟未更新，未检测到执行中的工具。", askedAt: stamp, chat: .resume)
+                    evidence?.identify(t[0] + "/" + (last?[0] ?? "") + "/" + String(activity))
+                }
             case "failed": phase = .failed
             default: phase = .question
             }
-            if phase.actionable || phase == .running,
+            let canReply = phase.usesPreset || evidence?.chat != nil
+            if canReply || phase == .running,
                 !(try queue.rows("SELECT 1 FROM queued_items WHERE thread_id=? LIMIT 1", [s[0]])).isEmpty
             {
                 // Never send a second message when the user or a client has queued work.
                 continue
             }
             var distinctInput = false
-            if phase.actionable {
+            if canReply {
                 let input = try hist.rows(
                     """
                     SELECT json_extract(item_json,'$.content[0].text') FROM thread_items
@@ -179,7 +192,8 @@ struct Reader {
             ).first
         else { return nil }
         let all = (try? JSONSerialization.jsonObject(with: Data(row[5].utf8))) as? [Any] ?? []
-        let questions = all.filter { !settled($0) }
+        let pending = all.enumerated().filter { !settled($0.element) }
+        let questions = pending.map(\.element)
         guard all.isEmpty || !questions.isEmpty else {
             return (fallback, Evidence(reason: "结构化问题已结束或撤销。", superseded: true))
         }
@@ -191,6 +205,7 @@ struct Reader {
             : titles.compactMap(Signal.consentPhrase).first
         var phase: Phase
         var reason: String
+        var chat: ChatReply?
         let check =
             questions.isEmpty && completed && row[0] == finalID && (row[5].isEmpty || row[5] == "[]")
             ? ProjectCheck.match(row[4]) : nil
@@ -201,16 +216,25 @@ struct Reader {
             phase = .approval
             reason = (questions.isEmpty ? "正文" : "问题标题") + "含请求用语「\(phrase)」，尚未核实系统审批。"
         } else if !questions.isEmpty {
-            phase = hasOptions ? .choice : .question
-            reason = hasOptions ? "结构化问题带有可选项。" : "结构化问题需要填写答案。"
+            chat = ChatReply.structured(pending, context: row[4])
+            phase = hasOptions || chat?.hasChoice == true ? .choice : .question
+            reason = phase == .choice ? "结构化问题带有可选项。" : "结构化问题需要填写答案。"
+            if chat == nil { reason += "包含需人工核对的内容或未识别的选项，仅提醒。" }
         } else {
             phase = Signal.classify(row[4])
             guard phase != .done else { return nil }
-            if phase.actionable && (!completed || row[0] != finalID) { phase = .question }
+            if completed, row[0] == finalID, row[5].isEmpty || row[5] == "[]" {
+                if phase == .question || phase == .followUp {
+                    chat = ChatReply.text(row[4])
+                    if chat?.hasChoice == true { phase = .choice }
+                }
+            } else if phase.usesPreset {
+                phase = .question
+            }
             switch phase {
             case .ready, .format: reason = "末轮已结束，整条消息匹配预设短问句。"
-            case .followUp: reason = "提问附带上下文，需核对后再继续。"
-            default: reason = "检测到提问，未匹配可自动回复的独立短句。"
+            case .choice: reason = "末轮文字中有可选项。"
+            default: reason = chat == nil ? "无法确认是可代答的普通提问，仅提醒。" : "末轮文字正在等待答复。"
             }
         }
         guard
@@ -227,12 +251,14 @@ struct Reader {
         if superseded {
             phase = fallback
             reason = "提问后已有用户输入，旧问题不再计时。"
+            chat = nil
         }
         var info = Evidence(
             reason: reason, askedAt: timestamp(row[3], now: now) ?? timestamp(row[2], now: now),
             inputAt: timestamp(later[1], now: now), questionCount: questions.count,
-            laterTools: Int(later[2]) ?? 0, superseded: superseded, check: superseded ? nil : check)
-        info.identify(row[0] + "/" + row[1] + "/" + row[5])
+            laterTools: Int(later[2]) ?? 0, superseded: superseded, check: superseded ? nil : check,
+            chat: chat)
+        info.identify(row[0] + "/" + row[1] + "/" + row[5] + (chat == nil ? "" : "/" + row[4]))
         return (phase, info)
     }
 
@@ -247,16 +273,17 @@ struct Reader {
         let state = (obj["status"] as? String ?? "").lowercased()
         return [
             "resolved", "answered", "cancelled", "canceled", "dismissed", "completed", "approved", "denied",
-            "expired",
+            "expired", "skipped", "rejected", "superseded", "closed",
         ].contains(state)
             || (obj["resolved"] as? Bool) == true || (obj["answered"] as? Bool) == true
+            || (obj["pending"] as? Bool) == false
     }
 
     private func pendingValue(_ raw: Any) -> Bool {
         if settled(raw) || raw is NSNull { return false }
         if let flag = raw as? Bool { return flag }
         if let items = raw as? [Any] { return items.contains(where: pendingValue) }
-        if let obj = raw as? Object { return !obj.isEmpty && (obj["pending"] as? Bool) != false }
+        if let obj = raw as? Object { return !obj.isEmpty }
         if let text = raw as? String {
             return !["", "none", "false", "null", "resolved", "cancelled"].contains(text.lowercased())
         }
@@ -272,11 +299,7 @@ struct Reader {
             return timestamp(ms.stringValue, now: now)
         }
         var info = Evidence(reason: reason, askedAt: times.min(), questionCount: requests.count)
-        let identifiers = requests.map { item -> Any in
-            guard let o = item as? Object else { return item }
-            return o["id"] ?? o["requestId"] ?? o["questionId"] ?? o["title"] ?? item
-        }
-        if let data = try? JSONSerialization.data(withJSONObject: identifiers, options: .sortedKeys) {
+        if let data = try? JSONSerialization.data(withJSONObject: requests, options: .sortedKeys) {
             info.identify(String(decoding: data, as: UTF8.self))
         }
         return info
@@ -342,9 +365,20 @@ struct Reader {
         let questionState = val("userQuestions")["questions"] as? Object
         let questions = questionState?["active"] as? [Any]
         let response = last["response"] as? String ?? ""
-        let phase: Phase
+        var phase: Phase
         var evidence: Evidence?
-        let active = (questions ?? []).filter(pendingValue)
+        let unanswered = (questions ?? []).enumerated().filter { pendingValue($0.element) }
+        let active = unanswered.map(\.element)
+        let inbox = val("inbox")
+        let queues = inbox["queues"] as? [String: [Any]]
+        let claim = inbox["claim"] as? [String: [Any]]
+        let clearInbox =
+            queues?.values.allSatisfy({ $0.isEmpty }) == true
+            && claim?.values.allSatisfy({ $0.isEmpty }) == true
+        let idle =
+            clearInbox && (val("sessionStats")["pendingCalls"] as? Object)?.isEmpty == true
+            && (val("actionCards")["pendingStatus"] as? Object)?.isEmpty == true
+            && val("goal")["current"] is NSNull
         if let key = ["pendingRequest", "pendingApproval", "request", "pending"].first(where: {
             approval[$0].map(pendingValue) == true
         }), let pending = approval[key] {
@@ -354,26 +388,28 @@ struct Reader {
             let hasOptions = active.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
             phase = hasOptions ? .choice : .question
             evidence = dshEvidence(active, reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。", now: now)
+            if clearInbox { evidence?.chat = ChatReply.structured(unanswered, context: response) }
+            if evidence?.chat?.hasChoice == true { phase = .choice }
+            if evidence?.chat == nil {
+                evidence?.reason += clearInbox ? "需人工核对，仅提醒。" : "未确认输入队列为空，仅提醒。"
+            }
         } else if (approval["turnOpen"] as? Bool) == true || bound["openTurnStartSeq"] is Int {
             phase = now.timeIntervalSince(date) >= 600 ? .stalled : .running
+            if phase == .stalled, idle, questions?.isEmpty == true {
+                evidence = Evidence(reason: "超过 10 分钟未更新，未检测到待执行操作。", askedAt: date, chat: .resume)
+                evidence?.identify(String(date.timeIntervalSince1970))
+            }
         } else if questions?.isEmpty == false {
             phase = .done
             evidence = Evidence(reason: "问题已结束或撤销。", superseded: true)
         } else {
             let signal = Signal.classify(response)
-            let inbox = val("inbox")
-            let queues = inbox["queues"] as? [String: [Any]]
-            let claim = inbox["claim"] as? [String: [Any]]
             let certain =
                 (approval["turnOpen"] as? Bool) == false && questions?.isEmpty == true
                 && (bound["lastStepBoundary"] as? Object)?["kind"] as? String == "end"
                 && bound["lastTurn"] as? Int == last["turn"] as? Int
-                && queues?.values.allSatisfy({ $0.isEmpty }) == true
-                && claim?.values.allSatisfy({ $0.isEmpty }) == true
-                && (val("sessionStats")["pendingCalls"] as? Object)?.isEmpty == true
-                && (val("actionCards")["pendingStatus"] as? Object)?.isEmpty == true
-                && (val("goal")["current"] is NSNull)
-            phase = signal.actionable && !certain ? .question : signal
+                && idle
+            phase = signal.usesPreset && !certain ? .question : signal
             if phase.needsAttention {
                 let check = phase == .projectCheck ? ProjectCheck.match(response) : nil
                 let reason =
@@ -393,6 +429,10 @@ struct Reader {
                     }
                 } else {
                     evidence = Evidence(reason: reason)
+                    if certain, phase == .question || phase == .followUp {
+                        evidence?.chat = ChatReply.text(response)
+                        if evidence?.chat?.hasChoice == true { phase = .choice }
+                    }
                 }
                 evidence?.identify(response)
             }

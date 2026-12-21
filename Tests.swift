@@ -324,7 +324,7 @@ enum RelayTests {
             _ = v.process(snap, now: asked)
             check(
                 v.process(snap, now: due).eligible.isEmpty && v.scheduledAutomatically.isEmpty,
-                "never automate \(phase)")
+                "a phase alone cannot authorize a reply: \(phase)")
         }
         var logItem = Decision(request, delivery: Delivery(request)!, deadline: due, now: due)
         let log = storage.journal
@@ -444,15 +444,18 @@ enum RelayTests {
             """)
         sql("queue_1.sqlite", "CREATE TABLE queued_items(thread_id TEXT);")
         let id = "session-" + uuid
-        func writeDSH(active: Bool, open: Bool = false, kind: String = "end") throws {
+        func writeDSH(
+            active: Bool, open: Bool = false, kind: String = "end",
+            cards: [[String: Any]] = [], queued: Bool = false
+        ) throws {
             let values: [String: Any] = [
                 "approvalState": ["turnOpen": open],
                 "turnBoundary": ["lastTurn": 1, "lastStepBoundary": ["kind": kind]],
-                "userQuestions": ["questions": ["active": active ? ["q"] : []]],
+                "userQuestions": ["questions": ["active": active ? ["q"] as [Any] : cards]],
                 "turnOutline": ["turns": [["seq": 8, "turn": 1, "response": "是否继续？"]]],
                 "goal": ["current": NSNull()], "sessionStats": ["pendingCalls": [String: Int]()],
                 "actionCards": ["pendingStatus": [String: Int]()],
-                "inbox": ["queues": ["0": []], "claim": ["pending": []]],
+                "inbox": ["queues": ["0": queued ? ["reply"] : []], "claim": ["pending": []]]
             ]
             let root: [String: Any] = [
                 "record": ["identity": ["cwd": "/tmp"], "rows": values.mapValues { ["val": $0] }]
@@ -752,7 +755,7 @@ enum RelayTests {
         check(
             Delivery(fixture(.choice)) == nil && Delivery(fixture(.pendingApproval)) == nil
                 && Delivery(fixture(.followUp)) == nil,
-            "additional display phases never trigger a delivery")
+            "no reply to an unverified question or native approval")
         sql(
             historyFile,
             """
@@ -1099,6 +1102,215 @@ enum RelayTests {
         ] {
             check(Delivery(rejected, policy: rules) == nil, "no DSH stale, uncertain, busy or composite reply")
         }
+        // Exercise the actual scanner, persisted countdown, preflight and CLI arguments, not a live client.
+        func chat(_ body: [String: Any], open: Bool = false) throws -> Session {
+            let json = String(
+                decoding: try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]),
+                as: UTF8.self
+            ).replacingOccurrences(of: "'", with: "''")
+            sql(
+                historyFile,
+                """
+                DELETE FROM thread_items WHERE turn_id='chat';
+                DELETE FROM thread_turns WHERE turn_id='chat';
+                INSERT INTO thread_turns VALUES('\(uuid)','chat','\(open ? "inProgress" : "completed")',
+                  1799999999,\(open ? "NULL" : "1800000000"),'ask',30);
+                INSERT INTO thread_items VALUES('\(uuid)','chat','ask','agentMessage','\(json)',
+                  31,1800000000000,1800000000000,31);
+                """)
+            return latest()
+        }
+        func countdown(_ job: Session) -> RelayState {
+            var state = RelayState()
+            _ = state.process(Snapshot(), now: before)
+            _ = state.process(Snapshot(sessions: [job]), now: start)
+            return state
+        }
+        func answer(_ job: Session) -> String? { Delivery(job, policy: countdown(job))?.reply }
+        func card(_ options: [Any], title: String = "选择一种布局？") throws -> Session {
+            try chat(["questions": [["title": title, "options": options]]], open: true)
+        }
+        let preferred = try card(["第一项", "private-option（推荐）"])
+        var preferences = countdown(preferred)
+        check(
+            preferences.scheduledAutomatically.contains(preferred.ticket), "structured choice must schedule")
+        let original = Snapshot(sessions: [preferred])
+        check(
+            preferences.process(original, now: deadline.addingTimeInterval(-1)).eligible.isEmpty, "not early")
+        try storage.save(preferences)
+        preferences = try storage.read()
+        check(preferences.process(original, now: deadline).eligible.count == 1, "due after restart")
+        let selected = Delivery(preferred, policy: preferences)!
+        check(selected.arguments.last == "选择第 2 项", "use a recommended option even when it is not first")
+        let audit = Decision(preferred, delivery: selected, deadline: deadline, now: deadline)
+        let stateText = try String(contentsOf: storage.file, encoding: .utf8)
+        let decisionText = String(decoding: try JSONEncoder().encode(audit), as: UTF8.self)
+        check(
+            !stateText.contains("private-option") && !decisionText.contains("private-option")
+                && audit.action == selected.reply, "log only the ordinal, not the arbitrary label")
+        var sent = preferences
+        let checked = reader.recheck(preferred, at: deadline)
+        check(sent.claim(preferred, current: checked, now: deadline), "claim after exact structured recheck")
+        check(!sent.claim(preferred, current: checked, now: deadline), "no second choice for the same turn")
+        check(!Signal.distinctInput(selected.reply), "our own choice cannot start a feedback loop")
+        var upgradeChat = RelayState()
+        upgradeChat.automaticFrom = before
+        _ = upgradeChat.process(original, now: deadline)
+        check(upgradeChat.scheduledAutomatically.isEmpty, "do not adopt questions predating this feature")
+        sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
+        var withInput = preferences
+        let queuedChoice = reader.recheck(preferred, at: deadline)
+        check(
+            !withInput.claim(preferred, current: queuedChoice, now: deadline),
+            "queued answer wins over a choice")
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        let changedOptions = try card(["新选项", "private-option（推荐）"])
+        check(
+            changedOptions.event != preferred.event
+                && !preferences.claim(
+                    preferred, current: reader.recheck(preferred, at: deadline), now: deadline),
+            "even when the ordinal matches, a replacement question cannot inherit a delivery")
+        check(answer(try card(["甲", "乙"])) == "选择第 1 项", "first if no preference")
+        check(answer(try card(["甲（不推荐）", "乙 [Default]"])) == "选择第 2 项", "default tag")
+        check(
+            answer(try card(["A (not recommended)", "B (recommended)"])) == "选择第 2 项",
+            "negated recommendation should not win")
+        check(answer(try card(["A", "B【默认推荐】"])) == "选择第 2 项", "combined default tag")
+        check(
+            answer(try card([["label": "A"], ["label": "B", "isRecommended": true]])) == "选择第 2 项",
+            "structured recommendation flag")
+        check(
+            answer(try card([["label": "A", "disabled": true], ["label": "B"]])) == "选择第 2 项",
+            "skip unavailable choices without renumbering")
+        let tagged = try chat(["questions": [["title": "选择主题", "defaultIndex": 1, "options": ["X", "Y"]]]])
+        check(answer(tagged) == "选择第 2 项", "question default index")
+        let group: [[String: Any]] = [
+            ["title": "旧问题", "status": "answered", "options": ["A"]],
+            ["title": "配色", "options": ["A", "B (Recommended)"]],
+            ["title": "还有什么要求？", "options": NSNull()],
+        ]
+        let batched = try chat(["questions": group], open: true)
+        check(answer(batched) == "第 2 题：选择第 2 项；第 3 题：继续", "preserve numbering of unresolved questions")
+        check(!Signal.distinctInput(answer(batched)), "multi-question delivery is also an automatic input")
+        check(
+            answer(try chat(["questions": [["title": "需要补充什么？"]]], open: true)) == "继续",
+            "free-form structured question")
+        for (text, expected) in [
+            ("方案 A 还是方案 B？", "选择第 1 项"), ("方案 A 还是方案 B（推荐）？", "选择第 2 项"),
+            ("请选择：\n1. 经典\n2. 紧凑（默认）", "选择第 2 项"),
+            ("请选择：\n- 方案甲\n- 方案乙【推荐】", "选择第 2 项"),
+            ("选项 1、选项 2（推荐）？", "选择第 2 项"),
+            ("用窄版或宽版（默认）？", "选择第 2 项"),
+            ("Which layout?\nA. Compact\nB. Wide (Recommended)", "选择第 2 项"),
+            ("需要你提供进一步信息。", "继续"), ("第一阶段已经完成。是否继续？", "继续"),
+        ] {
+            let row = try chat(["text": text])
+            check(answer(row) == expected, "text reply: \(text)")
+        }
+        check(answer(try chat(["text": "还需要哪些信息？"], open: true)) == nil, "unfinished text is not input")
+        check(answer(try chat(["text": "已完成，不需要你操作。"])) == nil, "negative statement")
+        check(answer(try chat(["text": "为什么会延迟？\n已经定位并完成验证。"])) == nil, "answered heading")
+        check(
+            answer(try chat(["text": "为什么会延迟？\n1. 网络不稳定\n2. 多次重试"])) == nil,
+            "an explanation with a question heading is not an invitation to choose")
+        check(
+            answer(try chat(["text": "请选择显示方式：\n1. 大图\n2. 列表（推荐）\n\n注：已按你的偏好设置完毕。"])) == nil,
+            "do not revive a previous choice from a completed explanation")
+        check(
+            answer(try chat(["text": "下面是对比：\n1. 速度\n2. 质量\n还要补充什么？"])) == "继续",
+            "do not select from a list of facts followed by a different question")
+        check(
+            answer(try chat(["text": "是否继续？", "questions": [["title": "问题", "status": "expired"]]])) == nil,
+            "no fallback for expired cards")
+        check(
+            answer(try card(["Allow", "Deny"], title: "Run this command?")) == nil,
+            "English permission labels")
+        check(answer(try card(["允许", "拒绝"], title: "是否运行该命令？")) == nil, "Chinese permission labels")
+        check(answer(try chat(["questions": [["title": "输入", "isSecret": true]]])) == nil, "hidden fields")
+        check(
+            answer(
+                try chat(["questions": [["title": "选择方式", "options": ["A", "B"], "requiresApproval": true]]]))
+                == nil,
+            "explicit approval flag on a neutral question")
+        check(
+            answer(try chat(["questions": [["title": "版式", "options": ["A", "B"]], ["title": "请输入密码"]]]))
+                == nil,
+            "a sensitive question cannot receive a batch reply")
+        check(
+            answer(try card(["可用", "不可用"], title: "是否同意在外部系统提交需确认的写操作？")) == nil,
+            "explicit authorization is not a regular multiple choice question")
+        check(answer(try card(["同意", "取消"], title: "是否允许我执行命令？")) == nil, "permission is not a preference")
+        check(answer(try card(["同意授权", "拒绝"], title: "请选择")) == nil, "permission in labels")
+        check(answer(try card(["X", "Y"], title: "请输入一次性验证码")) == nil, "sensitive input")
+        check(answer(try card([["label": "A", "disabled": true]])) == nil, "no available option")
+        check(
+            answer(try chat(["questions": [["title": "?", "options": "bad"]]])) == nil, "unknown option shape"
+        )
+        let withdrawn = try chat(["questions": [["title": "?", "status": "cancelled"]]])
+        check(answer(withdrawn) == nil, "withdrawn question")
+        check(
+            answer(try chat(["questions": [["title": "?", "status": "skipped"]]])) == nil, "skipped question")
+        check(
+            answer(try chat(["questions": [["title": "?", "pending": false]]])) == nil, "inactive question")
+        check(
+            answer(try chat(["questions": [["title": "?", "answered": true]]])) == nil, "resolved question")
+        let needsAnswer = try card(["一", "二"])
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','reply','userMessage','{}',32,1800000001000,1800000001000,32);
+            """)
+        check(answer(latest()) == nil, "human answer supersedes automatic reply")
+        var beforeManual = countdown(needsAnswer)
+        check(
+            !beforeManual.claim(
+                needsAnswer, current: reader.recheck(needsAnswer, at: deadline), now: deadline),
+            "manual response during preflight")
+        _ = try card(["一", "二"])
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','native','mcpToolCall',
+              '{"status":"pendingApproval"}',32,1800000001000,NULL,32);
+            """)
+        check(
+            latest().phase == .pendingApproval && answer(latest()) == nil, "native approval wins over choice")
+        check(answer(waiting!) == nil, "DSH native approval never queues a response")
+        let dshText = try readDSHCheck(startMS: 1_799_999_995_000, text: "方案 A 还是方案 B（推荐）？")
+        check(answer(dshText) == "选择第 2 项", "DSH completed choice")
+        let dshBusy = try readDSHCheck(startMS: 1_799_999_995_000, text: "你有什么偏好？", busy: true)
+        check(answer(dshBusy) == nil, "do not nudge a busy DSH turn")
+        let dshQuestions: [[String: Any]] = [["id": "same", "title": "版式？", "options": ["A", "B（推荐）"]]]
+        try writeDSH(active: false, open: true, cards: dshQuestions)
+        let dshChoice = reader.recheck(dsh, at: start).sessions[0]
+        check(answer(dshChoice) == "选择第 2 项", "active DSH choice")
+        try writeDSH(active: false, open: true, cards: dshQuestions, queued: true)
+        var dshTimer = countdown(dshChoice)
+        check(
+            !dshTimer.claim(dshChoice, current: reader.recheck(dsh, at: deadline), now: deadline),
+            "DSH queued input cancels the automatic answer")
+        try writeDSH(
+            active: false, open: true, cards: [["id": "same", "title": "版式？", "options": ["A", "B"]]])
+        check(
+            reader.recheck(dsh, at: start).sessions[0].event != dshChoice.event, "DSH hashes the options too")
+        try writeDSH(active: false, open: true)
+        check(answer(reader.recheck(dsh, at: deadline).sessions[0]) == "继续", "idle DSH turn")
+        _ = try chat(["text": "正在整理结果"], open: true)
+        let idle = reader.recheck(codex, at: deadline).sessions[0]
+        check(idle.phase == .stalled && answer(idle) == "继续", "stalled Codex without active work")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','work','commandExecution',
+              '{"status":"inProgress"}',32,1800000001000,NULL,32);
+            """)
+        check(
+            answer(reader.recheck(codex, at: deadline).sessions[0]) == nil, "long command is not a stuck chat"
+        )
+        sql(historyFile, "UPDATE thread_items SET item_type='sleep' WHERE item_id='work';")
+        check(answer(reader.recheck(codex, at: deadline).sessions[0]) == nil, "do not interrupt sleep")
+        sql(historyFile, "UPDATE thread_turns SET status='failed' WHERE turn_id='chat';")
+        check(answer(reader.recheck(codex, at: deadline).sessions[0]) == nil, "do not resume failed turns")
         try FileManager.default.moveItem(at: project, to: folder.appendingPathComponent("renamed-original"))
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         check(
@@ -1111,22 +1323,35 @@ enum RelayTests {
             let now = Date()
             timerState.minutes = 1
             let timerRequest = projectPrompt(.latest, time: now)
-            let timerSnapshot = Snapshot(sessions: [timerRequest])
+            func timed(_ job: Session) -> Session {
+                var evidence = job.evidence!
+                evidence.askedAt = now
+                return Session(
+                    client: job.client, key: UUID().uuidString, turn: job.turn,
+                    title: "test", phase: job.phase, changed: now, cwd: job.cwd, revision: job.revision,
+                    evidence: evidence)
+            }
+            let timerChoice = timed(preferred)
+            let timerText = timed(try chat(["text": "还有哪些要求？"]))
+            let timerSnapshot = Snapshot(sessions: [timerRequest, timerChoice, timerText])
             _ = timerState.process(Snapshot(), now: now.addingTimeInterval(-1))
             _ = timerState.process(timerSnapshot, now: now)
             try storage.save(timerState)
             timerState = try storage.read()
-            var dispatches = 0
+            var dispatches = [String]()
             repeat {
                 let time = Date()
                 for job in timerState.process(timerSnapshot, now: time).eligible {
                     check(time.timeIntervalSince(now) >= 60, "no early delivery")
-                    if timerState.claim(job, current: timerSnapshot, now: time) { dispatches += 1 }
+                    let payload = Delivery(job, policy: timerState)!.reply
+                    if timerState.claim(job, current: timerSnapshot, now: time) { dispatches.append(payload) }
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             } while Date().timeIntervalSince(now) < 61
-            check(dispatches == 1, "one eligible event after one minute")
-            print("Wall timer passed: 60 s, exactly one simulated handoff")
+            check(
+                dispatches == [ProjectCheck.latest.reply, "选择第 2 项", "继续"],
+                "one eligible event per session after one minute")
+            print("Wall timer passed: 60 s, exactly one simulated handoff each for Git, choice and free text")
         }
     }
 }

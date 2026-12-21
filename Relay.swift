@@ -58,7 +58,7 @@ enum Phase: String, Codable {
     case stopped = "已中断"
     case done = "已完成"
     var needsAttention: Bool { self != .running && self != .done && self != .stopped }
-    var actionable: Bool { self == .ready || self == .format || self == .projectCheck }
+    var usesPreset: Bool { self == .ready || self == .format || self == .projectCheck }
     var reply: String? {
         switch self {
         case .ready: return "继续"
@@ -140,6 +140,7 @@ struct Evidence {
     var requestKey: String?
     var check: ProjectCheck?
     var turnStart: Date?
+    var chat: ChatReply?
 
     mutating func identify(_ identity: String) {
         requestKey = SHA256.hash(data: Data(identity.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -174,12 +175,12 @@ struct Session: Identifiable {
     }
 }
 
-// No model response, title or question becomes an instruction to the CLI.
+// Never treat an automatic reply as a new independent user request.
 enum Signal {
     static func distinctInput(_ text: String?) -> Bool {
         guard let text else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !value.isEmpty && value != "继续" && value != "markdown"
+        return !value.isEmpty && value != "继续" && value != "markdown" && !ChatReply.isGenerated(value)
             && !ProjectCheck.allCases.contains { $0.reply.lowercased() == value }
     }
 
@@ -205,11 +206,14 @@ enum Signal {
             hasQuestion || end.hasSuffix("?") || end.hasSuffix("？")
             || [
                 "请确认", "请回复", "请授权", "确认后", "同意后", "需要你", "需要您", "等你", "等待你的",
-                "回复「继续", "请点击", "please confirm", "waiting for approval", "waiting for your",
+                "回复「继续", "请点击", "请选择", "请补充", "请提供", "请告诉我", "请填写",
+                "please choose", "please select", "please provide", "need your input",
+                "please confirm", "waiting for approval", "waiting for your",
             ].contains { end.contains($0) }
+            || ChatReply.listedChoices(end) != nil
         if consentPhrase(end) != nil { return .approval }
         if hasQuestion { return .question }
-        // Only optional presentation preferences, never structured input or arbitrary option labels.
+        // Preserve the original standalone replies before considering general questions.
         let formats = [
             "输出格式用 markdown 还是 json？", "markdown 还是 json？", "markdown or json?",
             "输出格式选 markdown 还是 json？", "你希望用 markdown 还是 json？",
@@ -298,6 +302,8 @@ struct RelayState: Codable {
     var defaultUsed: Set<String>?
     // The first scan with global Git replies must not pick up pre-upgrade requests.
     var checksFrom: Date?
+    // Newly supported chat replies must never adopt pre-upgrade questions or idle turns.
+    var chatFrom: Date?
     // Bind each countdown to the directory seen at scheduling, not to a permission list.
     var scheduledScopes: [String: ProjectScope]?
     var automatic: Bool { automaticEnabled ?? true }
@@ -306,6 +312,13 @@ struct RelayState: Codable {
     private func action(for s: Session) -> (reply: String, scope: ProjectScope?)? {
         guard automatic && !paused else { return nil }
         if let reply = s.phase.reply { return (reply, nil) }
+        if let info = s.evidence, let chat = info.chat,
+            [.choice, .question, .followUp, .stalled].contains(s.phase),
+            info.requestKey != nil, !info.superseded, info.inputAt == nil,
+            let automaticFrom, let chatFrom, s.timerOrigin > max(automaticFrom, chatFrom)
+        {
+            return (chat.message, nil)
+        }
         guard s.phase == .projectCheck, let info = s.evidence, let check = info.check,
             info.questionCount == 0, info.requestKey != nil, !info.superseded, info.inputAt == nil,
             let askedAt = info.askedAt, let automaticFrom, let checksFrom
@@ -374,12 +387,13 @@ struct RelayState: Codable {
         guard !paused else { return result }
         if automaticFrom == nil { automaticFrom = now }
         if checksFrom == nil { checksFrom = now }
+        if chatFrom == nil { chatFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped && snapshot.issues[$0.client] == nil }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
         for s in rows where s.event != s.legacyEvent {
             if hidden.remove(s.legacyEvent) != nil { hidden.insert(s.event) }
-            if s.phase.actionable, seen.remove(s.legacyEvent) != nil {
+            if s.phase.usesPreset, seen.remove(s.legacyEvent) != nil {
                 seen.insert(s.event)
                 deadlines[s.event] = deadlines[s.legacyEvent]
                 if overdue.remove(s.legacyEvent) != nil { overdue.insert(s.event) }
