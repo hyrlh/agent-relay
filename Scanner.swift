@@ -143,7 +143,7 @@ struct Reader {
             default: phase = .question
             }
             let canReply = phase.usesPreset || evidence?.chat != nil
-            if canReply || phase == .running,
+            if canReply || phase == .running || evidence?.confirmation != nil,
                 !(try queue.rows("SELECT 1 FROM queued_items WHERE thread_id=? LIMIT 1", [s[0]])).isEmpty
             {
                 // Never send a second message when the user or a client has queued work.
@@ -183,7 +183,7 @@ struct Reader {
         if !completed,
             let pending = try hist.rows(
                 """
-                SELECT item_id,created_at_ms FROM thread_items
+                SELECT item_id,created_at_ms,json_extract(item_json,'$.message') FROM thread_items
                 WHERE thread_id=? AND turn_id=? AND completed_at_ms IS NULL
                 AND item_type IN ('commandExecution','fileChange','mcpToolCall')
                 AND json_extract(item_json,'$.status') IN ('waitingOnApproval','waitingForApproval','pendingApproval')
@@ -192,14 +192,17 @@ struct Reader {
             ).first
         {
             var info = Evidence(reason: "工具明确报告正在等待审批。", askedAt: timestamp(pending[1], now: now))
-            info.identify(pending[0])
+            info.confirmation = ConfirmationRequest.detect([pending[2]], askedAt: info.askedAt ?? now)
+            info.identify(pending[0] + (info.expiresAt == nil ? "" : "/" + pending[2]))
             return (.pendingApproval, info)
         }
         guard
             let row = try hist.rows(
                 """
                 SELECT item_id,rollout_ordinal,created_at_ms,completed_at_ms,
-                       json_extract(item_json,'$.text'),json_extract(item_json,'$.questions')
+                       json_extract(item_json,'$.text'),json_extract(item_json,'$.questions'),
+                       json_extract(item_json,'$.requiresApproval') OR json_extract(item_json,'$.requiresConfirmation'),
+                       json_extract(item_json,'$.isSecret') OR json_extract(item_json,'$.sensitive')
                 FROM thread_items WHERE thread_id=? AND turn_id=? AND item_type='agentMessage'
                 AND (item_id=? OR json_extract(item_json,'$.phase')='final_answer'
                      OR json_array_length(item_json,'$.questions')>0)
@@ -216,13 +219,25 @@ struct Reader {
         let titles = questions.compactMap { ($0 as? Object)?["title"] as? String }
         let hasOptions = questions.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
         let prompts = questions.isEmpty ? [String(row[4].suffix(400))] : titles
+        let askedAt = timestamp(row[3], now: now) ?? timestamp(row[2], now: now)
+        let confirmation = ConfirmationRequest.detect(
+            [row[4]] + questionTexts(questions), askedAt: askedAt ?? now)
         var phase: Phase
         var reason: String
         var chat: ChatReply?
         let check =
             questions.isEmpty && completed && row[0] == finalID && (row[5].isEmpty || row[5] == "[]")
             ? ProjectCheck.match(row[4]) : nil
-        if let check {
+        if let confirmation {
+            phase = .approval
+            reason = confirmation.reason
+        } else if row[6] == "1" {
+            phase = .approval
+            reason = "消息明确标记了审批或确认要求。"
+        } else if row[7] == "1" {
+            phase = .question
+            reason = "消息标记为敏感输入，仅提醒。"
+        } else if let check {
             phase = .projectCheck
             reason = "完整匹配单项 Git 只读请求「\(check.rawValue)」。"
         } else if let action = prompts.compactMap(Signal.confirmationAction).first {
@@ -271,18 +286,26 @@ struct Reader {
             chat = nil
         }
         var info = Evidence(
-            reason: reason, askedAt: timestamp(row[3], now: now) ?? timestamp(row[2], now: now),
+            reason: reason, askedAt: askedAt,
             inputAt: timestamp(later[1], now: now), questionCount: questions.count,
             laterTools: Int(later[2]) ?? 0, superseded: superseded, check: superseded ? nil : check,
-            chat: chat)
+            chat: chat, confirmation: superseded ? nil : confirmation)
         if !questions.isEmpty, let chat {
             info.desktop = DesktopQuestion(item: row[0], ordinal: row[1], pending: pending, reply: chat)
             if info.desktop == nil {
                 info.reason = "这张卡片不是可唯一定位的普通单选题；不发送排队文字。"
             }
         }
-        info.identify(row[0] + "/" + row[1] + "/" + row[5] + (chat == nil ? "" : "/" + row[4]))
+        info.identify(
+            row[0] + "/" + row[1] + "/" + row[5] + (chat == nil && confirmation == nil ? "" : "/" + row[4]))
         return (phase, info)
+    }
+
+    private func questionTexts(_ questions: [Any]) -> [String] {
+        questions.flatMap { raw -> [String] in
+            guard let item = raw as? Object else { return [] }
+            return ["title", "question", "prompt", "description", "message"].compactMap { item[$0] as? String }
+        }
     }
 
     private func timestamp(_ value: String, now: Date) -> Date? {
@@ -313,7 +336,7 @@ struct Reader {
         return false
     }
 
-    private func dshEvidence(_ requests: [Any], reason: String, now: Date) -> Evidence {
+    private func dshEvidence(_ requests: [Any], reason: String, now: Date, context: String = "") -> Evidence {
         let objects = requests.compactMap { $0 as? Object }
         let times = objects.compactMap { item -> Date? in
             guard let ms = (item["createdAtMs"] ?? item["startedAtMs"] ?? item["createdAt"]) as? NSNumber,
@@ -322,8 +345,14 @@ struct Reader {
             return timestamp(ms.stringValue, now: now)
         }
         var info = Evidence(reason: reason, askedAt: times.min(), questionCount: requests.count)
+        if let confirmation = ConfirmationRequest.detect(
+            [context] + questionTexts(requests), askedAt: info.askedAt ?? now)
+        {
+            info.reason = confirmation.reason
+            info.confirmation = confirmation
+        }
         if let data = try? JSONSerialization.data(withJSONObject: requests, options: .sortedKeys) {
-            info.identify(String(decoding: data, as: UTF8.self))
+            info.identify(String(decoding: data, as: UTF8.self) + (info.expiresAt == nil ? "" : context))
         }
         return info
     }
@@ -410,12 +439,23 @@ struct Reader {
         } else if !active.isEmpty {
             let hasOptions = active.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
             phase = hasOptions ? .choice : .question
-            evidence = dshEvidence(active, reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。", now: now)
-            if clearInbox { evidence?.chat = ChatReply.structured(unanswered, context: response) }
+            evidence = dshEvidence(
+                active, reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。", now: now, context: response)
+            if evidence?.confirmation != nil {
+                phase = .approval
+            } else if clearInbox {
+                evidence?.chat = ChatReply.structured(unanswered, context: response)
+            }
             if evidence?.chat?.hasChoice == true { phase = .choice }
             if evidence?.chat == nil {
                 evidence?.reason += clearInbox ? "需人工核对，仅提醒。" : "未确认输入队列为空，仅提醒。"
             }
+        } else if questions?.isEmpty != false,
+            let confirmation = ConfirmationRequest.detect([response], askedAt: date)
+        {
+            phase = .approval
+            evidence = Evidence(reason: confirmation.reason, askedAt: date, confirmation: confirmation)
+            evidence?.identify(response)
         } else if (approval["turnOpen"] as? Bool) == true || bound["openTurnStartSeq"] is Int {
             phase = now.timeIntervalSince(date) >= 600 ? .stalled : .running
             if phase == .stalled, idle, questions?.isEmpty == true {
@@ -462,6 +502,12 @@ struct Reader {
                 }
                 evidence?.identify(response)
             }
+        }
+        if evidence?.confirmation != nil,
+            queues?.values.contains(where: { !$0.isEmpty }) == true
+                || claim?.values.contains(where: { !$0.isEmpty }) == true
+        {
+            return nil
         }
         let name = (rows["title"] as? Object)?["val"] as? String ?? ""
         return Session(

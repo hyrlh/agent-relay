@@ -35,7 +35,8 @@ struct Panel: View {
     }
 
     var body: some View {
-        let warning = monitor.menuBadge.warning
+        let badge = monitor.menuBadge
+        let warning = badge.warning
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 11) {
                 Image(systemName: warning ? "exclamationmark.triangle.fill" : "timer")
@@ -51,7 +52,7 @@ struct Panel: View {
                     HStack(spacing: 5) {
                         Circle().fill(warning || monitor.state.paused ? .orange : accent).frame(
                             width: 6, height: 6)
-                        Text(monitor.state.paused ? "已暂停" : (warning ? "有异常" : "本机监控中"))
+                        Text(badge.headline)
                         if let date = monitor.lastScan { Text(date, style: .time) }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
@@ -172,7 +173,13 @@ struct Panel: View {
                             Text(selected.title).font(.headline).textSelection(.enabled)
                             Text(selected.client.rawValue + " · " + selected.key).textSelection(.enabled).font(
                                 .caption.monospaced())
-                            Text(selected.phase.rawValue + " · " + explanation(selected))
+                            if selected.evidence?.expiresAt != nil
+                                && monitor.snapshot.issues[selected.client] == nil
+                            {
+                                confirmationDetails(selected)
+                            } else {
+                                Text(selected.phase.rawValue + " · " + explanation(selected))
+                            }
                             if selected.phase == .projectCheck {
                                 LabeledContent("工作目录", value: selected.cwd).textSelection(.enabled)
                             }
@@ -213,7 +220,8 @@ struct Panel: View {
                             }
                             LabeledContent(
                                 "最近活动", value: selected.changed.formatted(date: .abbreviated, time: .standard))
-                            if let d = monitor.state.deadlines[selected.event],
+                            if selected.evidence?.expiresAt == nil,
+                                let d = monitor.state.deadlines[selected.event],
                                 !monitor.state.spent.contains(selected.ticket)
                             {
                                 let label =
@@ -269,8 +277,43 @@ struct Panel: View {
         }
     }
 
+    private func confirmationDetails(_ session: Session) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let window = monitor.state.confirmation(for: session, now: context.date) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(window.expired ? "确认已过期" : "等待本人确认", systemImage: "clock.badge.exclamationmark")
+                        .font(.headline).foregroundStyle(.orange)
+                    LabeledContent(
+                        "确认有效至（本机时间）",
+                        value: window.expiresAt.formatted(date: .abbreviated, time: .standard))
+                    if !window.expired {
+                        LabeledContent("剩余时间", value: shortTime(ceil(window.remaining)))
+                            .monospacedDigit().foregroundStyle(.orange)
+                    }
+                    if let local = monitor.state.deadlines[session.event] {
+                        let minutes = Int(local.timeIntervalSince(session.timerOrigin).rounded()) / 60
+                        LabeledContent(
+                            "本次默认等待 \(minutes) 分钟",
+                            value: local.formatted(date: .abbreviated, time: .standard))
+                    }
+                    Text(
+                        window.expired
+                            ? "有效期已过，请在原会话核对最新状态。"
+                            : (window.early ? "确认将在默认等待结束前过期，请及时处理。" : "请在有效期内前往原客户端确认。")
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text("仅提醒，不代发授权。").font(.caption).foregroundStyle(.secondary)
+                }.padding(12).background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+
     private func explanation(_ s: Session) -> String {
         if monitor.snapshot.issues[s.client] != nil { return "缓存 · 等待重新核对" }
+        if let window = monitor.state.confirmation(for: s, now: Date()) {
+            if window.expired { return "有效期已过，请核对原会话" }
+            return window.early ? "等满默认时长会过期，请及时确认" : "请在截止前确认"
+        }
         if monitor.state.spent.contains(s.ticket) {
             return s.hasCodexCard ? "本题已尝试处理，请查看记录" : "本轮已尝试发送，请查看记录"
         }
@@ -306,13 +349,20 @@ struct Panel: View {
         let stale = monitor.snapshot.issues[s.client] != nil
         let ticket = monitor.state.scheduledAutomatically.contains(s.ticket)
         let scheduled = ticket && !stale
+        let limited = !stale && s.evidence?.expiresAt != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(s.client.rawValue).font(.system(size: 11, weight: .semibold))
                 Text(String(s.key.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
                     .secondary)
                 Spacer()
-                if scheduled, monitor.desktopWait[s.ticket] != nil {
+                if limited, let expiry = s.evidence?.expiresAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let seconds = expiry.timeIntervalSince(context.date)
+                        Text(seconds > 0 ? "确认剩余 " + shortTime(ceil(seconds)) : "确认已过期")
+                            .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.orange)
+                    }
+                } else if scheduled, monitor.desktopWait[s.ticket] != nil {
                     Text("等待复查").font(.caption).foregroundStyle(.orange)
                 } else if scheduled, let d = monitor.state.deadlines[s.event] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -324,7 +374,9 @@ struct Panel: View {
                 {
                     Text("仅提醒").font(.caption).foregroundStyle(.secondary)
                 }
-                Text(s.phase.rawValue).foregroundStyle(s.phase.tint).font(.caption.weight(.semibold))
+                Text(limited ? "仅提醒" : s.phase.rawValue).foregroundStyle(s.phase.tint).font(
+                    .caption.weight(.semibold)
+                )
                     .padding(.vertical, 3).padding(.horizontal, 8).background(
                         s.phase.tint.opacity(0.1), in: Capsule())
             }
@@ -347,7 +399,9 @@ struct Panel: View {
                         monitor.save()
                     }
                 }
-                Button(s.client == .codex ? (s.phase == .pendingApproval ? "前往确认" : "打开会话") : "打开 DSH") {
+                Button(
+                    s.client == .codex ? (s.phase == .pendingApproval && !limited ? "前往确认" : "打开会话") : "打开 DSH"
+                ) {
                     monitor.open(s)
                 }
                 Menu {
@@ -372,7 +426,7 @@ struct Panel: View {
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12).stroke(
-                    scheduled ? accent : Color.secondary.opacity(0.15), lineWidth: 1))
+                    limited ? .orange : (scheduled ? accent : Color.secondary.opacity(0.15)), lineWidth: 1))
     }
     @ViewBuilder private var history: some View {
         HStack {
@@ -455,7 +509,7 @@ struct Panel: View {
             Divider()
             Text("如何使用").font(.headline)
             Text("Codex 前台单选题按推荐、默认或首项选择，再核对同轮答案。看不到卡片时等待复查，不排队发送序号。每道题只尝试一次。")
-            Text("普通文字提问仍可回复「继续」。审批、敏感输入及不支持的卡片仅提醒。代发可能消耗模型额度。暂停会取消计划。")
+            Text("普通提问可回复「继续」或指定的固定短答。审批与敏感输入仅提醒。限时确认显示有效期，剩余 2 分钟时再次提醒。代发可能消耗模型额度。暂停会取消计划。")
                 .foregroundStyle(.secondary)
             Button("显示已忽略的状态") {
                 monitor.state.hidden.removeAll()

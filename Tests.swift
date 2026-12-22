@@ -1189,6 +1189,215 @@ enum RelayTests {
         func card(_ options: [Any], title: String = "选择一种布局？") throws -> Session {
             try chat(["questions": [["title": title, "options": options]]], open: true)
         }
+        // 2.1: a completed action or a permission mentioned in a report isn't a new approval.
+        let requested = "回复「同意」即可采用推荐的报告格式。"
+        let limited = "本次确认有效至北京时间 **2027 年 1 月 15 日 16:10:00**。请回复「同意」以提交申请。"
+        check(Signal.classify("机器申请确认已完成。") == .done, "a completed application isn't a new question")
+        check(
+            try chat(["text": "已经更新确认有效期提醒和使用文档。"]).phase == .done,
+            "describing reminders is not an active confirmation")
+        check(
+            try readDSHCheck(startMS: nil, text: "已解释审批截止时间的含义。").phase == .done,
+            "describing the deadline field is not an approval")
+        let ordinary = [
+            ("已完成代码推送，是否继续分析？", "继续"),
+            ("不需要额外权限，是否继续测试？", "继续"),
+            ("已经获得授权，是否继续读取日志？", "继续"),
+            ("报告中包含审批流程，请选择展示格式", "继续"),
+            ("报告中包含审批流程，请选择展示格式：\n1. 表格\n2. 列表（推荐）", "选择第 2 项"),
+            ("推送已完成。\n是否继续分析？", "继续"),
+            ("回复「继续」即可继续分析", "继续"),
+            ("请回复 **“确定”** 即可采用这个展示方式。", "确定"),
+            (requested, "同意"), ("回复 **开始** 即可进行已有数据分析", "开始"),
+            ("请选择方案 A 或方案 B", "选择第 1 项"),
+        ]
+        for (body, expected) in ordinary {
+            let row = try chat(["text": body])
+            check(answer(row) == expected, "ordinary context: \(body)")
+            check(answer(try readDSHCheck(startMS: nil, text: body)) == expected, "DSH context: \(body)")
+            check(!Signal.distinctInput(expected), "never chain a generated reply")
+        }
+        for unsafe in [
+            "先让我推送。回复「继续」即可继续分析", "请回复「同意」即可申请测试资源。",
+            "请回复「同意」。", "请回复「确定」即可采用这个展示方式并提交。",
+            "请回复「运行脚本」即可继续分析。", "确认后将提交。已完成代码推送，是否继续分析？",
+            "已完成代码推送，是否继续部署？", "不需要额外权限，是否继续删除文件？",
+            "报告中包含审批流程，请选择展示格式：\n1. 表格\n2. 授权上传（推荐）",
+            "请确认是否申请一台测试机？",
+            "请回复「开始」即可进行已有数据分析。另请提供密码。",
+            "WRITE_CONFIRMATION_REQUIRED\n" + String(repeating: "…", count: 410) + "\n是否继续？",
+            "确认有效期：日期待定。是否继续？", limited,
+        ] {
+            check(answer(try chat(["text": unsafe])) == nil, "do not infer consent from mixed text")
+            check(answer(try readDSHCheck(startMS: nil, text: unsafe)) == nil, "no DSH consent inferred")
+        }
+        let contextual = try chat(["text": requested])
+        let padded = try chat(["text": String(repeating: " ", count: 4100) + "请" + requested])
+        check(padded.evidence?.chat?.contextual == true, "trimming must not lose the upgrade guard")
+        let explicitPolicy = countdown(contextual)
+        let explicitAction = Delivery(contextual, policy: explicitPolicy)!
+        check(explicitAction.arguments.suffix(2) == ["--message", "同意"], "send only the fixed phrase")
+        let actualRecord = Decision(contextual, delivery: explicitAction, deadline: deadline, now: deadline)
+        check(actualRecord.action == "同意" && !actualRecord.reason.contains("报告"), "no prompt in decision")
+        check(!Signal.distinctInput("第 2 题：确定"), "numbered generated confirmation is not user input")
+        check(
+            answer(try chat(["text": requested, "requiresApproval": true])) == nil,
+            "message-level approval overrides a requested short reply")
+        check(
+            answer(try chat(["text": requested, "sensitive": true])) == nil,
+            "message-level sensitivity overrides a requested short reply")
+        check(
+            answer(
+                try chat([
+                    "text": requested,
+                    "questions": [
+                        ["title": "请选择展示格式", "requiresConfirmation": true, "options": ["表格", "列表"]]
+                    ],
+                ])) == nil, "confirmation metadata takes priority over a safe body")
+        check(
+            answer(try chat(["text": "请先授权。", "questions": [["title": requested]]])) == nil,
+            "ordinary title cannot override context")
+        check(
+            answer(try chat(["questions": [["title": requested, "description": "还将提交资源申请"]]])) == nil,
+            "a second instruction in a field is not a single preference")
+        var oldPolicy = RelayState()
+        oldPolicy.automaticFrom = before
+        oldPolicy.chatFrom = before
+        oldPolicy.routineFrom = before
+        _ = oldPolicy.process(Snapshot(sessions: [contextual]), now: deadline)
+        check(oldPolicy.scheduledAutomatically.isEmpty, "no new reply to pre-upgrade messages")
+        var scheduledReply = countdown(contextual)
+        check(scheduledReply.scheduledAutomatically.contains(contextual.ticket), "schedule explicit phrase")
+        let timeBound = try chat(["text": limited])
+        let expires = start.addingTimeInterval(600)
+        check(timeBound.phase == .approval && timeBound.evidence?.expiresAt == expires, "explicit Beijing time")
+        for body in [
+            "确认有效期：北京时间 **2027 年 1 月 15 日 16:10:00**",
+            "确认有效至北京时间2027年1月15日16:10:00。",
+            "WRITE_CONFIRMATION_REQUIRED\n有效期至：2027-01-15 08:10 UTC",
+            "确认有效至北京时间 1 月 15 日 16:10:00。", "审批截止时间：2027/01/15 08:10 UTC",
+            "Confirmation expires at 2027-01-15T08:10:00Z", "审批有效至 2027-01-15T09:10:00+01:00",
+            "本次确认将于 2027-01-15 03:10:00 UTC-5 过期。", "确认有效至 2027-1-15 16:10 (UTC+08:00)",
+        ] {
+            check(ConfirmationRequest.detect([body], askedAt: start)?.expiresAt == expires, "parse \(body)")
+        }
+        let newYear = ISO8601DateFormatter().date(from: "2027-01-01T00:00:00Z")!
+        let local = Calendar(identifier: .gregorian).date(
+            from: DateComponents(
+                year: 2027, month: 1, day: 15, hour: 9, minute: 30))
+        check(
+            ConfirmationRequest.detect(["确认截止：2027-01-15 09:30"], askedAt: start)?.expiresAt == local,
+            "an unzoned deadline uses the local timezone")
+        check(
+            ConfirmationRequest.detect(
+                ["确认有效至 1月1日 00:00 UTC"],
+                askedAt: newYear.addingTimeInterval(-300))?.expiresAt == newYear, "year rollover")
+        for body in [
+            "报告有效至 2027-01-15 08:10:00 UTC。", "确认有效期：10:20:00",
+            "确认有效至 2027-02-29 09:30 UTC", "确认有效期：2027-03-31 25:00",
+            "审批截止时间：2027-01-15T08:10:00+15:00", "确认有效至 2027-01-15 08:10 PST",
+            "确认有效至 2027-01-15 08:10 UTC，确认有效至 2027-01-15 09:20 UTC",
+        ] {
+            check(
+                ConfirmationRequest.detect([body], askedAt: start)?.expiresAt == nil, "no guessed date: \(body)"
+            )
+        }
+        check(try readDSHCheck(startMS: nil, text: limited).evidence?.expiresAt == expires, "DSH expiry")
+        let nativeExpiry = try dshStatus(["message": limited], [])
+        check(
+            nativeExpiry?.phase == .pendingApproval && nativeExpiry?.evidence?.expiresAt == expires,
+            "DSH native expiry keeps its original priority")
+        try writeDSH(
+            active: false, open: true, cards: [["title": "版式", "description": limited, "options": ["a", "b"]]])
+        let dshExpiry = reader.recheck(dsh, at: start).sessions[0]
+        check(dshExpiry.evidence?.expiresAt == expires && answer(dshExpiry) == nil, "deadline in card details")
+        try writeDSH(active: false, open: true, cards: [["title": limited]], queued: true)
+        check(
+            reader.recheck(dsh, at: start).sessions.first?.evidence?.expiresAt == nil,
+            "DSH queued input clears confirmation reminder")
+        try writeDSH(
+            active: false, open: true,
+            cards: [
+                [
+                    "title": "版式", "message": "WRITE_CONFIRMATION_REQUIRED",
+                    "options": ["a", "b"],
+                ]
+            ])
+        check(answer(reader.recheck(dsh, at: start).sessions[0]) == nil, "undated connector confirmation")
+        check(
+            !scheduledReply.claim(contextual, current: reader.recheck(contextual, at: deadline), now: deadline),
+            "replacement confirmation wins at preflight")
+        let consent = Snapshot(sessions: [timeBound])
+        let status = Monitor()
+        status.snapshot = consent
+        _ = status.state.process(Snapshot(), now: before)
+        let notice = status.state.process(consent, now: start)
+        check(status.menuBadge.warning && status.menuBadge.tooltip.contains("确认"), "time-sensitive badge")
+        check(status.menuBadge.headline == "有确认提醒", "expiry alone is not a read failure")
+        status.snapshot.issues[.codex] = busyIssue
+        check(
+            status.menuBadge.headline == "有异常" && status.menuBadge.confirmation == nil,
+            "do not present cached confirmations as current")
+        status.snapshot = consent
+        check(
+            notice.alerts.count == 1 && status.state.scheduledAutomatically.isEmpty, "only one initial notice")
+        check(
+            status.state.deadlines[timeBound.event] == deadline, "retain the local wait as a separate reference"
+        )
+        status.state.minutes = 1
+        check(
+            status.state.confirmation(for: timeBound, now: start)?.early == true,
+            "changing the default does not move an existing wait")
+        check(
+            status.confirmationNotice([timeBound], now: start)?.contains("默认等待结束前过期") == true,
+            "warn when local wait is longer than validity")
+        check(
+            status.confirmationNotice([timeBound], now: expires.addingTimeInterval(-50))?.contains("即将过期")
+                == true,
+            "last two minutes")
+        check(
+            status.confirmationNotice([timeBound], now: expires)?.contains("已过期") == true,
+            "expired at the exact deadline")
+        check(
+            status.state.scanInterval(for: consent, now: expires.addingTimeInterval(-123)) == 3,
+            "scan at reminder threshold")
+        check(
+            status.state.scanInterval(for: consent, now: expires.addingTimeInterval(-2)) == 2,
+            "scan at expiry")
+        var shortWait = RelayState(minutes: 1)
+        _ = shortWait.process(consent, now: start)
+        check(
+            shortWait.confirmation(for: timeBound, now: start)?.early == false,
+            "do not warn about a shorter default wait")
+        check(
+            shortWait.process(consent, now: start.addingTimeInterval(60)).eligible.isEmpty,
+            "local deadline is not approval")
+        var late = RelayState()
+        check(late.process(consent, now: expires).alerts.count == 1, "no burst when first seen expired")
+        check(late.process(consent, now: deadline).alerts.isEmpty, "no repeated expiry after default wait")
+        for (offset, expected) in [(1, 0), (479, 0), (480, 1), (481, 0), (600, 1), (610, 0), (3600, 0)] {
+            let result = status.state.process(consent, now: start.addingTimeInterval(Double(offset)))
+            check(result.eligible.isEmpty && result.alerts.count == expected, "expiry stage at \(offset)s")
+            status.state = try JSONDecoder().decode(RelayState.self, from: JSONEncoder().encode(status.state))
+        }
+        status.state.dismiss(timeBound)
+        check(!status.menuBadge.warning && status.decisions.isEmpty, "hidden reminders do not warn or log")
+        sql("queue_1.sqlite", "INSERT INTO queued_items VALUES('\(uuid)');")
+        check(reader.recheck(timeBound, at: start).sessions.isEmpty, "queued user input clears the alert")
+        sql("queue_1.sqlite", "DELETE FROM queued_items;")
+        sql(
+            historyFile,
+            """
+            INSERT INTO thread_items VALUES('\(uuid)','chat','reply','userMessage','{}',32,1800000001000,1800000001000,32);
+            """)
+        check(latest().evidence?.expiresAt == nil, "manual answer cancels expiry")
+        let replacementQuestion = try chat(["text": "是否继续？"])
+        status.snapshot = Snapshot(sessions: [replacementQuestion])
+        _ = status.state.process(status.snapshot, now: deadline)
+        check(!status.menuBadge.warning && !status.state.seen.contains(timeBound.event), "clear expired event")
+        check(
+            status.state.nearExpiry?.isEmpty != false && status.state.overdue.isEmpty,
+            "clear all reminder stages")
         // Confirmation wording alone does not turn a presentation choice into an authorization.
         let routineQuestions = [
             "是否同意采用方案 A 的展示方式？", "是否允许我继续分析已有日志？",
@@ -1572,15 +1781,26 @@ enum RelayTests {
             }
             let timerChoice = timed(preferred)
             let timerText = timed(try chat(["text": "还有哪些要求？"]))
-            let timerSnapshot = Snapshot(sessions: [timerRequest, timerChoice, timerText, timed(regular)])
+            var expiring = timed(timeBound)
+            expiring.evidence?.confirmation = ConfirmationRequest(
+                expiresAt: now.addingTimeInterval(60), reason: "fixture")
+            let timerSnapshot = Snapshot(sessions: [
+                timerRequest, timerChoice, timerText, timed(regular), timed(contextual), expiring,
+            ])
             _ = timerState.process(Snapshot(), now: now.addingTimeInterval(-1))
             _ = timerState.process(timerSnapshot, now: now)
             try storage.save(timerState)
             timerState = try storage.read()
             var dispatches = [String]()
+            var expiryAlerts = 0
             repeat {
                 let time = Date()
-                for job in timerState.process(timerSnapshot, now: time).eligible {
+                let updates = timerState.process(timerSnapshot, now: time)
+                for job in updates.alerts where job.event == expiring.event {
+                    check(time.timeIntervalSince(now) >= 60, "no duplicate or early expiry notification")
+                    expiryAlerts += 1
+                }
+                for job in updates.eligible {
                     check(time.timeIntervalSince(now) >= 60, "no early delivery")
                     let payload = Delivery(job, policy: timerState)!.reply
                     if timerState.claim(job, current: timerSnapshot, now: time) { dispatches.append(payload) }
@@ -1588,10 +1808,11 @@ enum RelayTests {
                 Thread.sleep(forTimeInterval: 0.25)
             } while Date().timeIntervalSince(now) < 61
             check(
-                dispatches == [ProjectCheck.latest.reply, "选择第 2 项", "继续", "选择第 1 项"],
+                dispatches == [ProjectCheck.latest.reply, "选择第 2 项", "继续", "选择第 1 项", "同意"],
                 "one eligible event per session after one minute")
+            check(expiryAlerts == 1, "one expiry alert, no approval attempt")
             print(
-                "Wall timer passed: 60 s, one handoff each for Git, choice, free text and routine confirmation"
+                "Wall timer passed: 60 s, five handoffs and one separate expiry alert (no approval)"
             )
         }
     }

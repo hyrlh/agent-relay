@@ -142,6 +142,8 @@ struct Evidence {
     var turnStart: Date?
     var chat: ChatReply?
     var desktop: DesktopQuestion?
+    var confirmation: ConfirmationRequest?
+    var expiresAt: Date? { confirmation?.expiresAt }
 
     mutating func identify(_ identity: String) {
         requestKey = SHA256.hash(data: Data(identity.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -189,7 +191,7 @@ enum Signal {
     static func distinctInput(_ text: String?) -> Bool {
         guard let text else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !value.isEmpty && value != "继续" && value != "markdown" && !ChatReply.isGenerated(value)
+        return !value.isEmpty && value != "markdown" && !ChatReply.isGenerated(value)
             && !value.hasPrefix("<send_user_message_question_reply>")
             && !ProjectCheck.allCases.contains { $0.reply.lowercased() == value }
     }
@@ -249,13 +251,14 @@ enum Signal {
         let end = String(msg.suffix(400)).lowercased()
         let asks =
             hasQuestion || end.hasSuffix("?") || end.hasSuffix("？")
+            || end.range(of: #"(?<!申)请确认"#, options: .regularExpression) != nil
             || [
-                "请确认", "请回复", "请授权", "确认后", "同意后", "需要你", "需要您", "等你", "等待你的",
+                "请回复", "请授权", "确认后", "同意后", "需要你", "需要您", "等你", "等待你的",
                 "回复「继续", "请点击", "请选择", "请补充", "请提供", "请告诉我", "请填写",
                 "please choose", "please select", "please provide", "need your input",
                 "please confirm", "waiting for approval", "waiting for your",
             ].contains { end.contains($0) }
-            || ChatReply.listedChoices(end) != nil
+            || ChatReply.listedChoices(end) != nil || ChatReply.contextualPhrase(msg) != nil
         if consentPhrase(end) != nil || confirmationAction(end) != nil { return .approval }
         if hasQuestion || isRoutineConfirmation(msg) { return .question }
         // Preserve the original standalone replies before considering general questions.
@@ -317,7 +320,13 @@ struct MenuBadge {
     let count: Int
     let paused: Bool
     let warnings: [String]
-    var warning: Bool { !warnings.isEmpty }
+    let confirmation: String?
+    var warning: Bool { !warnings.isEmpty || confirmation != nil }
+    var headline: String {
+        if paused { return "已暂停" }
+        if !warnings.isEmpty { return "有异常" }
+        return confirmation == nil ? "本机监控中" : "有确认提醒"
+    }
     var symbol: String {
         if warning { return "exclamationmark.triangle.fill" }
         if paused { return "pause.circle" }
@@ -326,7 +335,8 @@ struct MenuBadge {
     var title: String { paused || count == 0 ? "" : " \(count)" }
     var tooltip: String {
         let normal = paused ? "已暂停" : "\(count) 个待处理会话"
-        return (["Agent Relay · " + normal] + warnings).joined(separator: "\n")
+        return (["Agent Relay · " + normal] + warnings + [confirmation].compactMap { $0 }).joined(
+            separator: "\n")
     }
 }
 
@@ -352,13 +362,15 @@ struct RelayState: Codable {
     // Keep existing chat plans but don't turn old authorization reminders into new replies.
     var routineFrom: Date?
     var desktopFrom: Date?
+    var contextualFrom: Date?
+    var nearExpiry: Set<String>?
     // Bind each countdown to the directory seen at scheduling, not to a permission list.
     var scheduledScopes: [String: ProjectScope]?
     var automatic: Bool { automaticEnabled ?? true }
     var scheduledAutomatically: Set<String> { autoTickets ?? [] }
 
     private func action(for s: Session) -> (reply: String, scope: ProjectScope?)? {
-        guard automatic && !paused else { return nil }
+        guard automatic && !paused, s.evidence?.confirmation == nil else { return nil }
         if let reply = s.phase.reply { return (reply, nil) }
         if let info = s.evidence, let chat = info.chat,
             [.choice, .question, .followUp, .stalled].contains(s.phase),
@@ -366,6 +378,7 @@ struct RelayState: Codable {
             let automaticFrom, let chatFrom, s.timerOrigin > max(automaticFrom, chatFrom)
         {
             if chat.routine, s.timerOrigin <= (routineFrom ?? .distantFuture) { return nil }
+            if chat.contextual, s.timerOrigin <= (contextualFrom ?? .distantFuture) { return nil }
             return (chat.message, nil)
         }
         guard s.phase == .projectCheck, let info = s.evidence, let check = info.check,
@@ -414,6 +427,10 @@ struct RelayState: Codable {
         for s in snapshot.sessions where snapshot.issues[s.client] == nil && !hidden.contains(s.event) {
             if s.phase == .running {
                 interval = min(interval, 20)
+            } else if let window = confirmation(for: s, now: now) {
+                interval = min(interval, 15)
+                let next = window.soon ? window.remaining : window.remaining - ConfirmationWindow.lead
+                if next > 0 { interval = min(interval, max(0.25, next)) }
             } else if s.phase.needsAttention && !spent.contains(s.ticket) {
                 interval = min(interval, 15)
                 if scheduledAutomatically.contains(s.ticket), let limit = deadlines[s.event] {
@@ -439,6 +456,7 @@ struct RelayState: Codable {
         if chatFrom == nil { chatFrom = now }
         if routineFrom == nil { routineFrom = now }
         if desktopFrom == nil { desktopFrom = now }
+        if contextualFrom == nil { contextualFrom = now }
         let rows = snapshot.sessions.filter { $0.phase != .stopped && snapshot.issues[$0.client] == nil }
         let events = Set(rows.map(\.event))
         // Carry over legacy automatic countdowns and opt-outs without scheduling old prompts on upgrade.
@@ -467,10 +485,12 @@ struct RelayState: Codable {
         deadlines = deadlines.filter { keep($0.key) }
         seen = seen.filter(keep)
         overdue = overdue.filter(keep)
+        nearExpiry = nearExpiry?.filter(keep)
         hidden = hidden.filter(keep)
         for s in rows {
             guard s.phase.needsAttention, !hidden.contains(s.event) else { continue }
-            if seen.insert(s.event).inserted {
+            let isNew = seen.insert(s.event).inserted
+            if isNew {
                 deadlines[s.event] = min(now, s.timerOrigin).addingTimeInterval(TimeInterval(minutes * 60))
                 if let since = automaticFrom, s.timerOrigin > since, s.timerOrigin <= now,
                     !s.hasCodexCard || (s.evidence?.desktop != nil && s.timerOrigin > (desktopFrom ?? now)),
@@ -487,6 +507,17 @@ struct RelayState: Codable {
                     autoTickets = scheduledAutomatically.union([s.ticket])
                 }
                 result.alerts.append(s)
+            }
+            // External validity is independent of the local waiting period. Notify once per
+            // transition, including across restarts, without scheduling a delivery.
+            if let window = confirmation(for: s, now: now) {
+                if window.expired {
+                    if overdue.insert(s.event).inserted && !isNew { result.alerts.append(s) }
+                } else if window.soon {
+                    if nearExpiry == nil { nearExpiry = [] }
+                    if nearExpiry?.insert(s.event).inserted == true && !isNew { result.alerts.append(s) }
+                }
+                continue
             }
             guard let limit = deadlines[s.event], now >= limit else { continue }
             if scheduledAutomatically.contains(s.ticket) && reply(for: s) != nil && !spent.contains(s.ticket) {

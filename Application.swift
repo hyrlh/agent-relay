@@ -136,20 +136,25 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func preview(_ path: String) {
         let date = Date()
         var snap = Snapshot()
-        snap.counts = [.codex: 6, .dsh: 2]
+        snap.counts = [.codex: 7, .dsh: 1]
         let examples: [(Client, Phase, String)] = [
             (.codex, .ready, "检查单元测试结果"),
-            (.dsh, .pendingApproval, "等待确认发布测试版本"),
+            (.codex, .approval, "测试环境资源申请"),
             (.codex, .projectCheck, "核对工作区变更"),
-            (.codex, .choice, "选择应用图标配色"), (.dsh, .question, "配置参数待核对"),
+            (.codex, .choice, "选择应用图标配色"), (.dsh, .question, "选择分析报告格式"),
             (.codex, .running, "多端测试"), (.codex, .running, "检查模拟样本"), (.codex, .running, "本地验证"),
         ]
         for (n, e) in examples.enumerated() {
             snap.sessions.append(
                 Session(
                     client: e.0, key: "demo-00\(4801+n)", turn: "1", title: e.2, phase: e.1,
-                    changed: date.addingTimeInterval(-482 - Double(n)), cwd: n == 2 ? "/tmp" : "", revision: ""))
+                    changed: date.addingTimeInterval(n == 1 ? -180 : -482 - Double(n)),
+                    cwd: n == 2 ? "/tmp" : "", revision: ""))
         }
+        let confirmation = ConfirmationRequest(expiresAt: date.addingTimeInterval(420), reason: "连接器要求确认写入操作。")
+        snap.sessions[1].evidence = Evidence(
+            reason: confirmation.reason, askedAt: date.addingTimeInterval(-180),
+            requestKey: "demo-expiry", confirmation: confirmation)
         snap.sessions[2].evidence = Evidence(
             reason: "完整匹配单项 Git 只读请求「git status」。", askedAt: date.addingTimeInterval(-484),
             requestKey: "demo-git", check: .status)
@@ -162,7 +167,7 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         snap.sessions[4].evidence = Evidence(
             reason: "末轮文字正在等待答复。", askedAt: date.addingTimeInterval(-360),
-            requestKey: "demo-question", chat: .resume)
+            requestKey: "demo-question", chat: ChatReply.text("回复「同意」即可采用推荐的报告格式。"))
         monitor.snapshot = snap
         monitor.lastScan = date
         _ = monitor.state.process(Snapshot(), now: date.addingTimeInterval(-3600))
@@ -172,7 +177,7 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             monitor.snapshot.verifiedAt[.codex] = date.addingTimeInterval(-90)
         }
         let size = PanelSize(availableHeight: CommandLine.arguments.contains("--compact") ? 540 : 900)
-        let detail = CommandLine.arguments.contains("--details") ? snap.sessions[3].event : nil
+        let detail = CommandLine.arguments.contains("--details") ? snap.sessions[1].event : nil
         let view = NSHostingView(
             rootView: Panel(
                 monitor: monitor, size: size, detail: detail,

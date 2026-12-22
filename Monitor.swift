@@ -35,13 +35,24 @@ final class Monitor: ObservableObject {
     private var notificationCenter: UNUserNotificationCenter { .current() }
 
     var visible: [Session] {
-        snapshot.sessions.filter { $0.phase != .done && $0.phase != .stopped && !state.hidden.contains($0.event) }
-            .sorted { a, b in
-                let p = { (s: Session) in
-                    self.state.scheduledAutomatically.contains(s.ticket) ? 0 : (s.phase.needsAttention ? 1 : 2)
-                }
-                return p(a) == p(b) ? a.changed > b.changed : p(a) < p(b)
+        let now = Date()
+        func activeExpiry(_ s: Session) -> Date {
+            guard snapshot.issues[s.client] == nil, let limit = s.evidence?.expiresAt, limit > now else {
+                return .distantFuture
             }
+            return limit
+        }
+        return snapshot.sessions.filter {
+            $0.phase != .done && $0.phase != .stopped && !state.hidden.contains($0.event)
+        }.sorted { a, b in
+            let aLimit = activeExpiry(a)
+            let bLimit = activeExpiry(b)
+            if aLimit != bLimit { return aLimit < bLimit }
+            let p = { (s: Session) in
+                self.state.scheduledAutomatically.contains(s.ticket) ? 0 : (s.phase.needsAttention ? 1 : 2)
+            }
+            return p(a) == p(b) ? a.changed > b.changed : p(a) < p(b)
+        }
     }
     func start() {
         do { state = try storage.read() } catch {
@@ -97,7 +108,25 @@ final class Monitor: ObservableObject {
         {
             warnings.append("桌面单选需要辅助功能权限，请查看设置")
         }
-        return MenuBadge(count: pending.count, paused: state.paused, warnings: warnings)
+        return MenuBadge(
+            count: pending.count, paused: state.paused, warnings: warnings,
+            confirmation: confirmationNotice(pending, now: Date()))
+    }
+
+    // Notifications and status bar help must not expose titles, message bodies or identifiers.
+    func confirmationNotice(_ sessions: [Session], now: Date) -> String? {
+        let windows = sessions.compactMap { state.confirmation(for: $0, now: now) }
+        guard !windows.isEmpty else { return nil }
+        let active = windows.filter { !$0.expired }
+        var parts = [String]()
+        if let next = active.min(by: { $0.expiresAt < $1.expiresAt }) {
+            let time = next.expiresAt.formatted(
+                date: Calendar.current.isDate(next.expiresAt, inSameDayAs: now)
+                    ? .omitted : .abbreviated, time: .standard)
+            parts.append("\(next.status) · \(time) 截止")
+        }
+        if active.count < windows.count { parts.append("\(windows.count - active.count) 个确认已过期") }
+        return parts.joined(separator: "；")
     }
     func badge() {
         refreshBadge?(menuBadge)
@@ -151,7 +180,8 @@ final class Monitor: ObservableObject {
             desktopWait = desktopWait.filter { state.scheduledAutomatically.contains($0.key) }
             guard save() else { return }
             if !changes.alerts.isEmpty {
-                notify("有 \(changes.alerts.count) 个会话需要查看", "请从菜单栏打开 Agent Relay。")
+                let message = confirmationNotice(changes.alerts, now: now) ?? "请从菜单栏打开 Agent Relay。"
+                notify("有 \(changes.alerts.count) 个会话需要查看", message)
             }
             for session in changes.eligible {
                 guard !state.paused, problem.isEmpty else { return }

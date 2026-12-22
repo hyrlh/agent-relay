@@ -7,7 +7,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$out/AppIcon.iconset" "$app/Contents/Resources"
 xcrun swift Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-core=(Relay.swift ChatReply.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift DesktopReceipt.swift DesktopAccess.swift)
+core=(Relay.swift ChatReply.swift Confirmation.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift DesktopReceipt.swift DesktopAccess.swift)
 xcrun swiftc -parse-as-library "${core[@]}" Panel.swift Application.swift -o "$mac/AgentRelay"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Agent Relay</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>16</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
+<key>CFBundleVersion</key><string>17</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
