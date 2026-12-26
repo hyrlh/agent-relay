@@ -302,8 +302,7 @@ final class Monitor: ObservableObject {
             NSWorkspace.shared.open(url)
         } else {
             NSWorkspace.shared.openApplication(
-                at: URL(fileURLWithPath: "/Applications/DeepSeek Harness.app"),
-                configuration: NSWorkspace.OpenConfiguration())
+                at: ClientPath.application("DeepSeek Harness"), configuration: NSWorkspace.OpenConfiguration())
         }
     }
     func copyID(_ s: Session) {

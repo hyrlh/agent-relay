@@ -7,7 +7,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$out/AppIcon.iconset" "$app/Contents/Resources"
 xcrun swift Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-core=(Relay.swift ChatReply.swift Confirmation.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift DesktopReceipt.swift DesktopAccess.swift)
+core=(Relay.swift ChatReply.swift Confirmation.swift ClientPath.swift Database.swift Scanner.swift Dispatch.swift Monitor.swift DesktopReceipt.swift DesktopAccess.swift)
 xcrun swiftc -parse-as-library "${core[@]}" Panel.swift Application.swift -o "$mac/AgentRelay"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

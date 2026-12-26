@@ -40,9 +40,9 @@ struct ReadFailure: Error, Codable, Equatable {
         return Self(store: store, reason: reason, code: Int(code), domain: .posix)
     }
 
-    static func dsh(_ error: Error) -> Self {
+    static func from(_ store: Store, _ error: Error) -> Self {
         let e = error as NSError
-        if e.domain == NSPOSIXErrorDomain { return .file(.dsh, Int32(e.code)) }
+        if e.domain == NSPOSIXErrorDomain { return .file(store, Int32(e.code)) }
         let reason: Reason
         switch CocoaError.Code(rawValue: e.code) {
         case .fileReadNoSuchFile, .fileNoSuchFile: reason = .missing
@@ -50,7 +50,11 @@ struct ReadFailure: Error, Codable, Equatable {
         case .propertyListReadCorrupt: reason = .invalid
         default: reason = .io
         }
-        return Self(store: .dsh, reason: reason, code: e.code, domain: .cocoa)
+        return Self(store: store, reason: reason, code: e.code, domain: .cocoa)
+    }
+
+    static func dsh(_ error: Error) -> Self {
+        from(.dsh, error)
     }
 }
 

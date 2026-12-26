@@ -23,12 +23,14 @@ struct Delivery {
         switch s.client {
         case .codex:
             guard Signal.uuid(s.key) else { return nil }
-            path = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            path = ClientPath.executable(
+                "ChatGPT", relativePath: "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
             arguments = ["queue", "--thread", s.key, "--resume", "--message", action]
             directory = FileManager.default.homeDirectoryForCurrentUser.path
         case .dsh:
             guard s.key.hasPrefix("session-"), Signal.uuid(String(s.key.dropFirst(8))) else { return nil }
-            path = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+            path = ClientPath.executable(
+                "DeepSeek Harness", relativePath: "Contents/Resources/runtime/cli/bin/dsh")
             arguments = [
                 "headless", "--session-id", s.key, "--permission-mode", "read-only",
                 "--approval-policy", "ask", action,

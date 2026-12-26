@@ -661,6 +661,30 @@ enum RelayTests {
             missingSources.issues[.codex]?.reason == .missing && missingSources.issues[.dsh]?.reason == .missing,
             "missing stores are not WAL recovery cases")
         check(ReadFailure.file(.history, EACCES).reason == .permission, "permission error classification")
+        let codexReadError = ReadFailure.from(.state, NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)))
+        check(
+            codexReadError.store == Store.state && codexReadError.reason == ReadFailure.Reason.permission,
+            "preserve Codex error source")
+        let fakeApps = folder.appendingPathComponent("Applications")
+        let fakeChatGPT = fakeApps.appendingPathComponent("ChatGPT.app/Contents/MacOS")
+        try FileManager.default.createDirectory(at: fakeChatGPT, withIntermediateDirectories: true)
+        let fakeDSH = fakeApps.appendingPathComponent("DeepSeek Harness.app")
+        try FileManager.default.createDirectory(at: fakeDSH, withIntermediateDirectories: true)
+        let fakeCodex = fakeChatGPT.appendingPathComponent("codex")
+        try Data().write(to: fakeCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCodex.path)
+        let resolvedCodex = ClientPath.resolveExecutable(
+            "ChatGPT", relativePath: "Contents/MacOS/codex", roots: [fakeApps])
+        check(resolvedCodex == fakeCodex.path, "prefer an installed user Applications client")
+        check(
+            ClientPath.resolveApplication("DeepSeek Harness", roots: [fakeApps]).path == fakeDSH.path,
+            "open the installed user Applications client")
+        let fallbackRoot = folder.appendingPathComponent("empty-Applications")
+        try FileManager.default.createDirectory(at: fallbackRoot, withIntermediateDirectories: true)
+        check(
+            ClientPath.resolveExecutable("ChatGPT", relativePath: "Contents/MacOS/codex", roots: [fallbackRoot])
+                == fallbackRoot.appendingPathComponent("ChatGPT.app/Contents/MacOS/codex").path,
+            "retain a deterministic client path when not installed")
         let replaced = folder.appendingPathComponent("replacement")
         try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
         let source = reader.codex.appendingPathComponent("state_5.sqlite")

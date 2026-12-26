@@ -1,10 +1,27 @@
 import Foundation
 
 private typealias Object = [String: Any]
-private let fm = FileManager.default
+private typealias DSHQuestion = (offset: Int, element: Any)
+
+private struct DSHContext {
+    let rows: Object
+    let last: Object
+    let approval: Object
+    let bound: Object
+    let questions: [Any]?
+    let response: String
+    let unanswered: [DSHQuestion]
+    let active: [Any]
+    let queues: [String: [Any]]?
+    let claim: [String: [Any]]?
+    let clearInbox: Bool
+    let idle: Bool
+    let date: Date
+    let now: Date
+}
 
 struct Reader {
-    var home = fm.homeDirectoryForCurrentUser
+    var home = FileManager.default.homeDirectoryForCurrentUser
     // Only the explicitly scoped, isolated acceptance run can read an agent-created test thread.
     var acceptanceThread: String? = nil
     var acceptanceFilter: (@Sendable (Session) -> Bool)? = nil
@@ -52,7 +69,8 @@ struct Reader {
                     result.counts[client] = list.count
                     result.sessions += list
                 } catch {
-                    result.issues[client] = (error as? ReadFailure) ?? ReadFailure.dsh(error)
+                    let store: Store = client == .dsh ? .dsh : .state
+                    result.issues[client] = (error as? ReadFailure) ?? ReadFailure.from(store, error)
                 }
                 result.reads.append(ReadSample(client: client, failure: result.issues[client], at: Date()))
             }
@@ -67,6 +85,9 @@ struct Reader {
         let state = try DB(.state, in: codex)
         let hist = try DB(.history, in: codex)
         let queue = try DB(.queue, in: codex)
+        // Read the queue once from one database snapshot instead of issuing one query per thread.
+        let queuedThreads = Set(
+            try queue.rows("SELECT DISTINCT thread_id FROM queued_items").compactMap { $0.first })
         let hasParent = try state.rows("PRAGMA table_info(threads)").contains {
             $0[1] == "attached_thread_parent_id"
         }
@@ -144,7 +165,7 @@ struct Reader {
             }
             let canReply = phase.usesPreset || evidence?.chat != nil
             if canReply || phase == .running || evidence?.confirmation != nil,
-                !(try queue.rows("SELECT 1 FROM queued_items WHERE thread_id=? LIMIT 1", [s[0]])).isEmpty
+                queuedThreads.contains(s[0])
             {
                 // Never send a second message when the user or a client has queued work.
                 continue
@@ -366,7 +387,7 @@ struct Reader {
             guard key.hasPrefix("session-"), Signal.uuid(String(key.dropFirst(8))) else { return [] }
             files = [dsh.appendingPathComponent(key + ".json")]
         } else {
-            files = try fm.contentsOfDirectory(at: dsh, includingPropertiesForKeys: Array(keys))
+            files = try FileManager.default.contentsOfDirectory(at: dsh, includingPropertiesForKeys: Array(keys))
         }
         var result = [Session]()
         for file in files where file.pathExtension == "json" {
@@ -398,122 +419,185 @@ struct Reader {
             let record = root["record"] as? Object, let rows = record["rows"] as? Object,
             let meta = record["identity"] as? Object, let cwd = meta["cwd"] as? String
         else { return nil }
-        func val(_ key: String) -> Object {
-            (rows[key] as? Object)?["val"] as? Object ?? [:]
-        }
-        guard val("subagent")["identity"] == nil,
-            let last = (val("turnOutline")["turns"] as? [Object])?.last,
+        guard dshValue(rows, "subagent")["identity"] == nil,
+            let last = (dshValue(rows, "turnOutline")["turns"] as? [Object])?.last,
             let seq = last["seq"] as? Int
         else { return nil }
-        let approval = val("approvalState")
-        let bound = val("turnBoundary")
-        if let boundary = bound["lastStepBoundary"] as? Object,
+        guard let classified = classifyDSH(rows: rows, last: last, date: date, now: now) else { return nil }
+        let name = (rows["title"] as? Object)?["val"] as? String ?? ""
+        return Session(
+            client: .dsh, key: id, turn: String(seq), title: displayName(name, cwd: cwd), phase: classified.phase,
+            changed: date, cwd: cwd, revision: String(date.timeIntervalSince1970),
+            hasDistinctInput: Signal.distinctInput(last["prompt"] as? String), evidence: classified.evidence)
+    }
+
+    private func classifyDSH(
+        rows: Object, last: Object, date: Date, now: Date
+    ) -> (phase: Phase, evidence: Evidence?)? {
+        let context = makeDSHContext(rows: rows, last: last, date: date, now: now)
+        if let boundary = context.bound["lastStepBoundary"] as? Object,
             let kind = boundary["kind"] as? String,
             ["interrupted", "cancelled", "canceled", "aborted"].contains(kind),
-            (approval["turnOpen"] as? Bool) != true, !(bound["openTurnStartSeq"] is Int)
+            (context.approval["turnOpen"] as? Bool) != true,
+            !(context.bound["openTurnStartSeq"] is Int)
         {
             return nil
         }
-        let questionState = val("userQuestions")["questions"] as? Object
+        let result: (phase: Phase, evidence: Evidence?)
+        if let pending = dshPendingApproval(context) {
+            result = pending
+        } else if !context.active.isEmpty {
+            result = dshActiveQuestion(context)
+        } else if context.questions?.isEmpty != false,
+            let confirmation = dshConfirmation(context)
+        {
+            result = confirmation
+        } else {
+            result = dshTurnState(context)
+        }
+        if result.evidence?.confirmation != nil,
+            context.queues?.values.contains(where: { !$0.isEmpty }) == true
+                || context.claim?.values.contains(where: { !$0.isEmpty }) == true
+        {
+            return nil
+        }
+        return result
+    }
+
+    private func makeDSHContext(rows: Object, last: Object, date: Date, now: Date) -> DSHContext {
+        let approval = dshValue(rows, "approvalState")
+        let bound = dshValue(rows, "turnBoundary")
+        let questionState = dshValue(rows, "userQuestions")["questions"] as? Object
         let questions = questionState?["active"] as? [Any]
         let response = last["response"] as? String ?? ""
-        var phase: Phase
-        var evidence: Evidence?
         let unanswered = (questions ?? []).enumerated().filter { pendingValue($0.element) }
         let active = unanswered.map(\.element)
-        let inbox = val("inbox")
+        let inbox = dshValue(rows, "inbox")
         let queues = inbox["queues"] as? [String: [Any]]
         let claim = inbox["claim"] as? [String: [Any]]
         let clearInbox =
             queues?.values.allSatisfy({ $0.isEmpty }) == true
             && claim?.values.allSatisfy({ $0.isEmpty }) == true
         let idle =
-            clearInbox && (val("sessionStats")["pendingCalls"] as? Object)?.isEmpty == true
-            && (val("actionCards")["pendingStatus"] as? Object)?.isEmpty == true
-            && val("goal")["current"] is NSNull
-        if let key = ["pendingRequest", "pendingApproval", "request", "pending"].first(where: {
-            approval[$0].map(pendingValue) == true
-        }), let pending = approval[key] {
-            phase = .pendingApproval
-            evidence = dshEvidence(pending as? [Any] ?? [pending], reason: "DSH 审批状态中存在未处理请求。", now: now)
-        } else if !active.isEmpty {
-            let hasOptions = active.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
-            phase = hasOptions ? .choice : .question
-            evidence = dshEvidence(
-                active, reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。", now: now, context: response)
-            if evidence?.confirmation != nil {
-                phase = .approval
-            } else if clearInbox {
-                evidence?.chat = ChatReply.structured(unanswered, context: response)
-            }
-            if evidence?.chat?.hasChoice == true { phase = .choice }
-            if evidence?.chat == nil {
-                evidence?.reason += clearInbox ? "需人工核对，仅提醒。" : "未确认输入队列为空，仅提醒。"
-            }
-        } else if questions?.isEmpty != false,
-            let confirmation = ConfirmationRequest.detect([response], askedAt: date)
-        {
+            clearInbox && (dshValue(rows, "sessionStats")["pendingCalls"] as? Object)?.isEmpty == true
+            && (dshValue(rows, "actionCards")["pendingStatus"] as? Object)?.isEmpty == true
+            && dshValue(rows, "goal")["current"] is NSNull
+        return DSHContext(
+            rows: rows, last: last, approval: approval, bound: bound, questions: questions, response: response,
+            unanswered: unanswered, active: active, queues: queues, claim: claim, clearInbox: clearInbox,
+            idle: idle, date: date, now: now)
+    }
+
+    private func dshPendingApproval(_ context: DSHContext) -> (phase: Phase, evidence: Evidence?)? {
+        guard let key = ["pendingRequest", "pendingApproval", "request", "pending"].first(where: {
+            context.approval[$0].map(pendingValue) == true
+        }), let pending = context.approval[key] else { return nil }
+        let evidence = dshEvidence(
+            pending as? [Any] ?? [pending], reason: "DSH 审批状态中存在未处理请求。", now: context.now)
+        return (.pendingApproval, evidence)
+    }
+
+    private func dshActiveQuestion(_ context: DSHContext) -> (phase: Phase, evidence: Evidence?) {
+        let hasOptions = context.active.contains { (($0 as? Object)?["options"] as? [Any])?.isEmpty == false }
+        var phase: Phase = hasOptions ? .choice : .question
+        var evidence = dshEvidence(
+            context.active,
+            reason: hasOptions ? "DSH 有待选择的选项。" : "DSH 有待答复的问题。",
+            now: context.now,
+            context: context.response)
+        if evidence.confirmation != nil {
             phase = .approval
-            evidence = Evidence(reason: confirmation.reason, askedAt: date, confirmation: confirmation)
-            evidence?.identify(response)
-        } else if (approval["turnOpen"] as? Bool) == true || bound["openTurnStartSeq"] is Int {
-            phase = now.timeIntervalSince(date) >= 600 ? .stalled : .running
-            if phase == .stalled, idle, questions?.isEmpty == true {
-                evidence = Evidence(reason: "超过 10 分钟未更新，未检测到待执行操作。", askedAt: date, chat: .resume)
-                evidence?.identify(String(date.timeIntervalSince1970))
-            }
-        } else if questions?.isEmpty == false {
-            phase = .done
-            evidence = Evidence(reason: "问题已结束或撤销。", superseded: true)
-        } else {
-            let signal = Signal.classify(response)
-            let certain =
-                (approval["turnOpen"] as? Bool) == false && questions?.isEmpty == true
-                && (bound["lastStepBoundary"] as? Object)?["kind"] as? String == "end"
-                && bound["lastTurn"] as? Int == last["turn"] as? Int
-                && idle
-            phase = signal.usesPreset && !certain ? .question : signal
-            if phase.needsAttention {
-                let check = phase == .projectCheck ? ProjectCheck.match(response) : nil
-                let reason =
-                    check.map { "DSH 单项 Git 只读请求「\($0.rawValue)」。" }
-                    ?? Signal.confirmationAction(String(response.suffix(400))).map {
-                        "DSH 提问中「确认后」涉及「\($0)」，需在原会话确认。"
-                    }
-                    ?? Signal.consentPhrase(String(response.suffix(400))).map {
-                        "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
-                    } ?? "根据 DSH 最近一轮的回复摘要判断。"
-                if let check {
-                    // The cache timestamp alone cannot distinguish an old turn being re-indexed.
-                    let ms = val("sessionListMetadata")["lastPromptAt"] as? NSNumber
-                    if let ms, ms.doubleValue >= 1_000_000_000_000,
-                        let started = timestamp(ms.stringValue, now: now), started <= date
-                    {
-                        evidence = Evidence(reason: reason, askedAt: date, check: check, turnStart: started)
-                    } else {
-                        evidence = Evidence(reason: "缺少可靠的轮次时间，仅提醒。")
-                    }
-                } else {
-                    evidence = Evidence(reason: reason)
-                    if certain, phase == .question || phase == .followUp {
-                        evidence?.chat = ChatReply.text(response)
-                        if evidence?.chat?.hasChoice == true { phase = .choice }
-                    }
-                }
-                evidence?.identify(response)
-            }
+        } else if context.clearInbox {
+            evidence.chat = ChatReply.structured(context.unanswered, context: context.response)
         }
-        if evidence?.confirmation != nil,
-            queues?.values.contains(where: { !$0.isEmpty }) == true
-                || claim?.values.contains(where: { !$0.isEmpty }) == true
-        {
+        if evidence.chat?.hasChoice == true { phase = .choice }
+        if evidence.chat == nil {
+            evidence.reason += context.clearInbox ? "需人工核对，仅提醒。" : "未确认输入队列为空，仅提醒。"
+        }
+        return (phase, evidence)
+    }
+
+    private func dshConfirmation(_ context: DSHContext) -> (phase: Phase, evidence: Evidence?)? {
+        guard let confirmation = ConfirmationRequest.detect([context.response], askedAt: context.date) else {
             return nil
         }
-        let name = (rows["title"] as? Object)?["val"] as? String ?? ""
-        return Session(
-            client: .dsh, key: id, turn: String(seq), title: displayName(name, cwd: cwd),
-            phase: phase, changed: date, cwd: cwd, revision: String(date.timeIntervalSince1970),
-            hasDistinctInput: Signal.distinctInput(last["prompt"] as? String), evidence: evidence)
+        var evidence = Evidence(reason: confirmation.reason, askedAt: context.date, confirmation: confirmation)
+        evidence.identify(context.response)
+        return (.approval, evidence)
+    }
+
+    private func dshTurnState(_ context: DSHContext) -> (phase: Phase, evidence: Evidence?) {
+        if (context.approval["turnOpen"] as? Bool) == true || context.bound["openTurnStartSeq"] is Int {
+            let phase: Phase = context.now.timeIntervalSince(context.date) >= 600 ? .stalled : .running
+            guard phase == .stalled, context.idle, context.questions?.isEmpty == true else {
+                return (phase, nil)
+            }
+            var evidence = Evidence(
+                reason: "超过 10 分钟未更新，未检测到待执行操作。", askedAt: context.date, chat: .resume)
+            evidence.identify(String(context.date.timeIntervalSince1970))
+            return (phase, evidence)
+        }
+        if context.questions?.isEmpty == false {
+            return (.done, Evidence(reason: "问题已结束或撤销。", superseded: true))
+        }
+        return dshCompletedTurn(context)
+    }
+
+    private func dshCompletedTurn(_ context: DSHContext) -> (phase: Phase, evidence: Evidence?) {
+        let signal = Signal.classify(context.response)
+        let certain = dshTurnIsCertain(context)
+        let phase = signal.usesPreset && !certain ? .question : signal
+        guard phase.needsAttention else { return (phase, nil) }
+        let check = phase == .projectCheck ? ProjectCheck.match(context.response) : nil
+        return dshCompletedEvidence(context, phase: phase, certain: certain, check: check)
+    }
+
+    private func dshTurnIsCertain(_ context: DSHContext) -> Bool {
+        (context.approval["turnOpen"] as? Bool) == false && context.questions?.isEmpty == true
+            && (context.bound["lastStepBoundary"] as? Object)?["kind"] as? String == "end"
+            && context.bound["lastTurn"] as? Int == context.last["turn"] as? Int
+            && context.idle
+    }
+
+    private func dshCompletedEvidence(
+        _ context: DSHContext, phase: Phase, certain: Bool, check: ProjectCheck?
+    ) -> (phase: Phase, evidence: Evidence?) {
+        let reason = dshPromptReason(context, check: check)
+        var evidence: Evidence
+        var adjustedPhase = phase
+        if let check {
+            // The cache timestamp alone cannot distinguish an old turn being re-indexed.
+            let ms = dshValue(context.rows, "sessionListMetadata")["lastPromptAt"] as? NSNumber
+            if let ms, ms.doubleValue >= 1_000_000_000_000,
+                let started = timestamp(ms.stringValue, now: context.now), started <= context.date
+            {
+                evidence = Evidence(reason: reason, askedAt: context.date, check: check, turnStart: started)
+            } else {
+                evidence = Evidence(reason: "缺少可靠的轮次时间，仅提醒。")
+            }
+        } else {
+            evidence = Evidence(reason: reason)
+            if certain, phase == .question || phase == .followUp {
+                evidence.chat = ChatReply.text(context.response)
+                if evidence.chat?.hasChoice == true { adjustedPhase = .choice }
+            }
+        }
+        evidence.identify(context.response)
+        return (adjustedPhase, evidence)
+    }
+
+    private func dshPromptReason(_ context: DSHContext, check: ProjectCheck?) -> String {
+        check.map { "DSH 单项 Git 只读请求「\($0.rawValue)」。" }
+            ?? Signal.confirmationAction(String(context.response.suffix(400))).map {
+                "DSH 提问中「确认后」涉及「\($0)」，需在原会话确认。"
+            }
+            ?? Signal.consentPhrase(String(context.response.suffix(400))).map {
+                "DSH 摘要含请求用语「\($0)」，尚未核实系统审批。"
+            } ?? "根据 DSH 最近一轮的回复摘要判断。"
+    }
+
+    private func dshValue(_ rows: Object, _ key: String) -> Object {
+        (rows[key] as? Object)?["val"] as? Object ?? [:]
     }
 
     private func displayName(_ title: String, cwd: String) -> String {

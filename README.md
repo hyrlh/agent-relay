@@ -55,6 +55,8 @@
 - **Codex Desktop**：单选卡片通过 macOS 辅助功能处理，普通文字消息仍使用桌面端自带的 CLI，不需要在终端操作。
 - **DSH**：带有内置 CLI 的 DeepSeek Harness 桌面端。
 
+Agent Relay 会同时查找系统级 `/Applications` 和当前用户的 `~/Applications` 目录，不要求客户端必须安装在系统级目录。
+
 ### 从源码运行
 
 ```bash

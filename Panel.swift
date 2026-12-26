@@ -499,7 +499,9 @@ struct Panel: View {
                     }
                 }
             }.font(.caption)
-            Toggle("系统通知", isOn: Binding(get: { monitor.state.notify }, set: monitor.toggleNotifications))
+            Toggle(
+                "系统通知",
+                isOn: Binding(get: { monitor.state.notify }, set: { enabled in monitor.toggleNotifications(enabled) }))
                 .toggleStyle(.switch)
             if !monitor.notificationHint.isEmpty { Text(monitor.notificationHint).foregroundStyle(.orange) }
             Button("查看诊断日志") {
